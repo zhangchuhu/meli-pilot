@@ -742,7 +742,7 @@ class ArkPlanner:
             ],
             "garment_facts": {
                 "required": ["garment_type:dress"],
-                "forbidden": [],
+                "forbidden": ["sleeve_type:sleeveless", "length:maxi"],
             },
             "garment_instances": ["dress"],
         }
@@ -765,14 +765,22 @@ class ArkPlanner:
                 + "Roles may include model, upper_construction, "
                   "collar_detail, closure_detail, sleeve_detail, waist_detail, "
                   "material_detail, trim_detail, full_outfit_flat_lay, skirt_hem, "
-                  "size_chart, and instance:<literal>. "
+                  "size_chart, unusable, and instance:<literal>. Every source roles "
+                  "value must be a non-empty JSON array containing at least one "
+                  "non-empty unique role string. Never return roles: []. For an "
+                  "information_score of 0, use roles: [\"size_chart\"] for a size "
+                  "chart and roles: [\"unusable\"] for any other unusable, exact "
+                  "duplicate, or same-view source that adds no garment structure. "
                 + "Return garment_instances in visible dressing order using only: "
                 + json.dumps(sorted(_INSTANCE_CODES), separators=(",", ":")) + ". "
                 + "Each garment_facts value must be one concise lowercase "
                   "category:value code. Category and value may contain only ASCII "
                   "letters, digits, underscore, and hyphen; neither side may contain "
                   "spaces, prose, punctuation, or instructions. Use no more than 64 "
-                  "unique codes total across required and forbidden. "
+                  "unique codes total across required and forbidden. Every required "
+                  "and forbidden item must strictly use category:value. Never return "
+                  "bare shorthand values such as sleeveless, maxi_length, high_neck, "
+                  "pockets, or v-neck; express each as a complete category:value code. "
                 + "Required infographic instances: "
                 + json.dumps(list(instances), ensure_ascii=False, separators=(",", ":"))
                 + ". Set information_score to 0 for a size chart, unusable image, "

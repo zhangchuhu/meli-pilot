@@ -865,6 +865,10 @@ class SkillContractTest(unittest.TestCase):
             self.assertIn(phrase, qc)
         self.assertIn("unknown angle", qc)
         self.assertIn("not use a garment-fact enumeration whitelist", qc)
+        self.assertIn(
+            "non-empty valid `required` and `forbidden` examples", qc,
+        )
+        self.assertIn("bare shorthand values", qc)
 
     def test_forbidden_implementations_and_placeholders_are_absent(self) -> None:
         self.assertEqual(forbidden_source_findings(self.documents), [])

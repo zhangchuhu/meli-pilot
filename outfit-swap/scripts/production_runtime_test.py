@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import struct
 import tempfile
@@ -1474,6 +1475,16 @@ class ProductionRuntimeContractTest(unittest.TestCase):
         self.assertEqual(
             set(example["garment_facts"]), {"required", "forbidden"},
         )
+        fact_code = re.compile(
+            r"[a-z][a-z0-9_-]{0,47}:[a-z0-9][a-z0-9_-]{0,79}\Z",
+        )
+        self.assertTrue(example["garment_facts"]["required"])
+        self.assertTrue(example["garment_facts"]["forbidden"])
+        self.assertTrue(all(
+            fact_code.fullmatch(code)
+            for group in ("required", "forbidden")
+            for code in example["garment_facts"][group]
+        ))
         self.assertEqual(example["garment_instances"], ["dress"])
 
         for angle in (
@@ -1484,6 +1495,23 @@ class ProductionRuntimeContractTest(unittest.TestCase):
         self.assertIn("Never invent angle aliases such as front-close", prompt)
         self.assertIn("one concise lowercase category:value code", prompt)
         self.assertIn("neither side may contain spaces", prompt)
+        self.assertIn(
+            "Every required and forbidden item must strictly use category:value",
+            prompt,
+        )
+        self.assertIn(
+            "Never return bare shorthand values such as sleeveless, maxi_length",
+            prompt,
+        )
+        self.assertIn(
+            "Every source roles value must be a non-empty JSON array",
+            prompt,
+        )
+        self.assertIn("Never return roles: []", prompt)
+        self.assertIn(
+            'use roles: ["size_chart"] for a size chart and roles: ["unusable"]',
+            prompt,
+        )
 
     def test_source_evidence_rejects_role_names_without_fact_values(self) -> None:
         from scripts import production_runtime
