@@ -1,0 +1,6 @@
+interface:
+  display_name: "Payment Ledger Reconciler"
+  short_description: "Delete selected payments and rebuild ledger balances"
+  default_prompt: "Use $payment-ledger-reconciler to remove Payment records to a specified total and generate a reconciled Excel file."
+policy:
+  allow_implicit_invocation: true
