@@ -485,9 +485,11 @@ else:raise SystemExit(8)
             future=executor.submit(scheduler.run,config)
             self.assertTrue(entered.wait(3))
             self.base.records[0]['record_id']='rec_2'
+            from urllib.parse import parse_qs,urlsplit
+            self.base.resolve_base=lambda url:{'data':{'base_token':'app_exact','table_id':'tbl_exact','view_id':parse_qs(urlsplit(url).query)['view'][0]}}
             try:
                 with self.assertRaisesRegex(ValueError,'claim|owned|active|table'):
-                    self.start()
+                    self.engine.start(URL.replace('vew_exact','vew_other'),host='codex',planner='codex-session',generator='codex-session',reviewer='codex-session',capabilities_file=self.capfile)
             finally:finish.set()
             self.assertEqual(future.result(timeout=5).failed,1)
         self.assertEqual(self.start()['selected'],1)
