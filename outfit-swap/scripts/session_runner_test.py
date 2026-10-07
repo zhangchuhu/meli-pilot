@@ -123,6 +123,183 @@ class SessionRunnerTest(unittest.TestCase):
         self.confirmed_failure(rid,g)
         return rid,self.engine.next(rid)
 
+    def test_source_reorder_preserves_selection_request_ids(self):
+        # Rebinding source_001 to the refreshed queue would choose source_2.
+        for infographic in (False, True):
+            for before_submission in (True, False):
+                with self.subTest(infographic=infographic,before_submission=before_submission):
+                    case=SessionRunnerTest();case.setUp()
+                    self.addCleanup(case.doCleanups)
+                    case.base=case.engine.base_factory(case.root)
+                    case.base.records[0]['fields']['原图'].append({'file_token':'source_2','name':'second.png'})
+                    rid=case.start()['run_id'];a=case.engine.next(rid)
+                    data=case.selection(a,infographic)
+                    data['source_evidence'].append({'source_id':'source_002','angle':'back','roles':['model'],'information_score':80})
+                    if not before_submission:
+                        self.assertTrue(case.submit(rid,a,'plan',data)['accepted'])
+                    case.base.records[0]['fields']['原图'].reverse()
+                    action=case.engine.resume(rid)
+                    if before_submission:
+                        self.assertEqual(action['request_id'],a['request_id'])
+                        self.assertEqual(action['source_images'][0]['attachment_id'],'source_1')
+                        self.assertTrue(case.submit(rid,a,'plan',data)['accepted'])
+                        action=case.engine.next(rid)
+                    if infographic:
+                        for round_ in (1,2):
+                            self.assertEqual(action['action'],'read_inventory')
+                            self.assertTrue(case.submit(rid,action,'inventory',{
+                                'schema_version':1,'request_id':action['request_id'],
+                                'target_digest':action['target_digest'],'reading_round':round_,
+                                'inventory':{'visible_text':['DRESS'],'panels':['main'],'garment_instances':['dress']}})['accepted'])
+                            action=case.engine.next(rid)
+                    self.assertEqual(action['action'],'generate')
+                    self.assertEqual(action['reference_tokens'],['source_1'])
+                    self.assertEqual(action['ordered_image_paths'][1],a['source_images'][0]['path'])
+                    self.assertTrue(case.engine.dispatch(rid,action['request_id'])['should_invoke'])
+
+    def test_resolved_selection_still_checks_original_source_bytes(self):
+        # A refreshed queue digest must not bless changed bytes after submission.
+        rid=self.start()['run_id'];a=self.engine.next(rid)
+        self.assertTrue(self.submit(rid,a,'plan',self.selection(a))['accepted'])
+        _write_png(Path(a['source_images'][0]['path']),width=70)
+        action=self.engine.resume(rid)
+        self.assertEqual(action['action'],'select_references')
+        self.assertNotEqual(action['request_id'],a['request_id'])
+        self.assertEqual(self.engine.status(rid)['metrics'].get('generation_requests',0),0)
+
+    def test_resolved_selection_still_checks_original_manifest_digest(self):
+        rid=self.start()['run_id'];a=self.engine.next(rid)
+        self.assertTrue(self.submit(rid,a,'plan',self.selection(a))['accepted'])
+        entry=self.engine._index(rid)['queue'][0]
+        manifest=Path(entry['task_dir'])/'requests'/a['request_id']/'input.json'
+        value=json.loads(manifest.read_text());value['sources'][0]['local_id']='source_009'
+        manifest.write_text(json.dumps(value))
+        action=self.engine.next(rid)
+        self.assertEqual(action['action'],'select_references')
+        self.assertNotEqual(action['request_id'],a['request_id'])
+
+    def test_explicit_retry_refreshes_changed_capabilities_preserving_history(self):
+        # Reusing the prior capability-bearing plan prevents dispatch in cycle 2.
+        for host in ('codex','openclaw'):
+            with self.subTest(host=host):
+                case=SessionRunnerTest();case.setUp();self.addCleanup(case.doCleanups)
+                rid,g=case.generation()
+                entry=case.engine._index(rid)['queue'][0]
+                for _ in range(3):
+                    case.confirmed_failure(rid,g);g=case.engine.next(rid)
+                self.assertEqual(g['action'],'completed')
+                before=task_state.load_state(entry['state_file'])['targets']['target_1']
+                old_plans={p:p.read_bytes() for p in (Path(entry['task_dir'])/'requests').glob('*/plan.json')}
+                self.assertTrue(old_plans)
+                caps=copy.deepcopy(CAPS);caps['host']=host
+                caps['generation'].update(backend_id='codex.imagegen' if host=='codex' else 'openclaw.image_generate',version='verified replacement version')
+                case.capfile.write_text(json.dumps(caps))
+                retry=case.engine.start(URL,host=host,planner='codex-session',generator=host+'-session',reviewer='codex-session',capabilities_file=case.capfile,retry_failed=True)['run_id']
+                action=case.engine.next(retry)
+                if action['action']=='select_references':
+                    self.assertTrue(case.submit(retry,action,'plan',case.selection(action))['accepted'])
+                    action=case.engine.next(retry)
+                self.assertEqual(action['action'],'generate')
+                self.assertEqual(action['backend_capabilities'],caps['generation'])
+                self.assertTrue(case.engine.dispatch(retry,action['request_id'])['should_invoke'])
+                after=task_state.load_state(entry['state_file'])['targets']['target_1']
+                self.assertEqual(after['session']['cycle'],before['session']['cycle']+1)
+                self.assertEqual(after['attempts'],1)
+                self.assertEqual(after['attempt_history'][:3],before['attempt_history'])
+                self.assertEqual(after['session']['requests'][:len(before['session']['requests'])],before['session']['requests'])
+                for path,content in old_plans.items():self.assertEqual(path.read_bytes(),content)
+
+    def test_large_persisted_run_resumes_terminalizes_and_releases_claim(self):
+        # The per-response envelope bound must not strand an unbounded run queue.
+        self.base=self.engine.base_factory(self.root)
+        self.base.records=[{'record_id':f'rec_{i}', 'fields':{'原图':[], '爆款图':[], '输出图':[], '任务状态':['未开始'],'处理明细':''}} for i in range(1,1001)]
+        def get_record(**kw):
+            return {'record':copy.deepcopy(next(r for r in self.base.records if r['record_id']==kw['record_id']))}
+        def update_record(**kw):
+            updates=json.loads(kw['canonical_payload'])['update_records']
+            for record in self.base.records:
+                if record['record_id'] in updates:record['fields'].update(updates[record['record_id']])
+            if 'rec_1' in updates:
+                self.base.status=updates['rec_1']['任务状态'];self.base.detail=updates['rec_1']['处理明细']
+            return {'ok':True}
+        # Only the external transport is substituted; queue/state/finalizer are real.
+        self.base.get_record=get_record;self.base.update_record_canonical=update_record
+        started=self.start();rid=started['run_id']
+        self.assertEqual(started['selected'],1000)
+        self.assertGreater(self.engine._index_path(rid).stat().st_size,256*1024)
+        try:
+            status=self.engine.status(rid)
+        except ValueError as error:
+            self.fail(f'persisted run index must remain readable: {error}')
+        self.assertEqual(status['stopped'],1000)
+        result=self.engine.resume(rid)
+        self.assertEqual((result['action'],result['failed'],result['stopped']),('completed',1000,0))
+        self.assertEqual(self.engine.next(rid)['failed'],1000)
+        self.assertTrue(all(r['fields']['任务状态']==['失败'] for r in self.base.records))
+        self.assertFalse(task_state.table_claim_path(self.root/'state','app_exact','tbl_exact').exists())
+        self.assertEqual(self.engine.status(rid)['failed'],1000)
+        self.assertEqual(self.start(record_limit=1,retry_failed=True)['selected'],1)
+
+    def test_source_set_change_invalidates_selection(self):
+        for submitted in (False,True):
+            with self.subTest(submitted=submitted):
+                case=SessionRunnerTest();case.setUp();self.addCleanup(case.doCleanups)
+                rid=case.start()['run_id'];a=case.engine.next(rid)
+                if submitted:self.assertTrue(case.submit(rid,a,'plan',case.selection(a))['accepted'])
+                case.base.records[0]['fields']['原图']=[{'file_token':'replacement_source','name':'new.png'}]
+                action=case.engine.resume(rid)
+                self.assertEqual(action['action'],'select_references')
+                self.assertNotEqual(action['request_id'],a['request_id'])
+                self.assertEqual(action['source_images'][0]['attachment_id'],'replacement_source')
+                with self.assertRaisesRegex(ValueError,'stale|cannot be replaced'):
+                    case.submit(rid,a,'plan',case.selection(a))
+                self.assertEqual(case.engine.status(rid)['metrics'].get('generation_requests',0),0)
+
+    def test_explicit_retry_unchanged_capabilities_reuses_plan(self):
+        rid,g=self.generation();entry=self.engine._index(rid)['queue'][0]
+        for _ in range(3):
+            self.confirmed_failure(rid,g);g=self.engine.next(rid)
+        before=task_state.load_state(entry['state_file'])['targets']['target_1']
+        retry=self.start(retry_failed=True)['run_id']
+        action=self.engine.next(retry)
+        self.assertEqual(action['action'],'generate')
+        self.assertEqual(action['backend_capabilities'],CAPS['generation'])
+        self.assertTrue(self.engine.dispatch(retry,action['request_id'])['should_invoke'])
+        after=task_state.load_state(entry['state_file'])['targets']['target_1']
+        self.assertEqual(after['target_plan'],before['target_plan'])
+        self.assertEqual(after['session']['cycle'],before['session']['cycle']+1)
+        self.assertEqual(after['attempts'],1)
+
+    def test_retry_cannot_switch_capabilities_of_active_cycle(self):
+        for status in ('prepared','dispatched','unknown'):
+            with self.subTest(status=status):
+                case=SessionRunnerTest();case.setUp();self.addCleanup(case.doCleanups)
+                rid,g=case.generation()
+                if status!='prepared':case.engine.dispatch(rid,g['request_id'])
+                if status=='unknown':
+                    error=case.root/'unknown.json';error.write_text(json.dumps({'outcome':'unknown','error':'connection lost'}))
+                    case.engine.report_error(rid,g['request_id'],error)
+                entry=case.engine._index(rid)['queue'][0]
+                before=task_state.load_state(entry['state_file'])
+                caps=copy.deepcopy(CAPS);caps['host']='openclaw';caps['generation']['backend_id']='openclaw.image_generate'
+                case.capfile.write_text(json.dumps(caps))
+                with self.assertRaisesRegex(ValueError,'active|owned'):
+                    case.engine.start(URL,host='openclaw',planner='codex-session',generator='openclaw-session',reviewer='codex-session',capabilities_file=case.capfile,retry_failed=True)
+                self.assertEqual(task_state.load_state(entry['state_file']),before)
+                resumed=case.engine.resume(rid)
+                self.assertEqual(resumed['request_id'],g['request_id'])
+                self.assertEqual(resumed['backend_capabilities'],CAPS['generation'])
+
+    def test_external_submission_keeps_byte_bound(self):
+        rid=self.start()['run_id'];a=self.engine.next(rid)
+        result=self.root/'oversize.json'
+        result.write_text(json.dumps(self.selection(a))+' '*(256*1024))
+        rejection=self.engine.submit('plan',rid,a['request_id'],result)
+        self.assertFalse(rejection['accepted'])
+        self.assertIn('byte bound',rejection['error'])
+        self.assertEqual(self.engine.next(rid)['request_id'],a['request_id'])
+        self.assertEqual(self.engine.status(rid)['metrics'].get('generation_requests',0),0)
+
     def test_retry_run_resume_preserves_paid_cycle_and_analysis(self):
         self.base=self.engine.base_factory(self.root)
         self.base.status=['失败']

@@ -43,9 +43,9 @@ def sha(path):
         return result.hexdigest()
 
 
-def read_json(path):
+def read_json(path, *, max_bytes=256*1024):
     raw=Path(path).read_text(encoding='utf-8')
-    if len(raw.encode())>256*1024:raise ValueError('JSON material exceeds byte bound')
+    if max_bytes is not None and len(raw.encode())>max_bytes:raise ValueError('JSON material exceeds byte bound')
     return json.loads(raw,object_pairs_hook=session_protocol._pairs,parse_constant=session_protocol._nonfinite)
 
 
@@ -141,6 +141,15 @@ class SessionMaterializer(materialization.ProductionTableAdapter):
                         if t['target_plan'] is not None and t['target_plan'].get('planning_source')=='session':t['target_plan']=None
                 if retry_failed and sources and targets and state['current_target'] is None:
                     task_state.prepare_retry(state,updated_at=now())
+                    # Only this explicit new-cycle boundary may refresh a session plan.
+                    # Prior request materials, plan files and journals remain immutable.
+                    for token in state['target_tokens']:
+                        target=state['targets'][token]
+                        plan=target['target_plan']
+                        if (target['status']=='pending' and plan is not None
+                                and plan.get('planning_source')=='session'
+                                and plan.get('generation_capabilities')!=self.retry_capabilities):
+                            target['target_plan']=None
         if rid not in getattr(self._base,'_records',{}):self._base.register_record(rid,directory/'generated_images')
         paths={'source':{},'target':{}};self._attachments[rid]=paths
         if sources and targets:
@@ -181,7 +190,8 @@ class SessionRunner:
         return self.runs_root/rid/'session-run.json'
 
     def _index(self,rid):
-        index=read_json(self._index_path(rid))
+        # Run queues are internal state and the authorized record count is unbounded.
+        index=read_json(self._index_path(rid),max_bytes=None)
         if index.get('schema_version')!=1 or index.get('run_id')!=rid:raise ValueError('invalid run index')
         if not isinstance(index.get('queue'),list):raise ValueError('invalid run queue')
         return index
@@ -214,6 +224,7 @@ class SessionRunner:
             base=self.base_factory(directory)
             adapter=SessionMaterializer(run_id=rid,run_dir=directory,runs_root=self.runs_root,state_root=self.state_root,base_service=base,ark_client=None)
             bounded=BoundedBase(base,read_semaphore=threading.BoundedSemaphore(1),write_semaphore=threading.BoundedSemaphore(1))
+            adapter.retry_capabilities=caps['generation']
             scope=adapter.resolve_base(url,bounded)
             task_state.claim_table_run(self.state_root,scope.app_token,scope.table_id,rid,'session',runs_root=self.runs_root)
             try:
@@ -480,7 +491,12 @@ class SessionRunner:
         return None
 
     def _validate_selection(self,request,entry,caps,inventory=None):
-        return session_protocol.validate_selection(json.dumps(request['result']),request_id=request['request_id'],input_digest=request['binding']['input_digest'],sources=tuple(session_protocol.ImageIdentity(i['local_id'],i['attachment_id'],Path(i['path']),i['sha256']) for i in entry['images']['source']),capabilities=caps,inventory=inventory)
+        # Local IDs belong to the exact request, never to a refreshed queue order.
+        manifest=read_json(Path(entry['task_dir'])/'requests'/request['request_id']/'input.json')
+        if digest(manifest)!=request['binding']['input_digest']:raise ValueError('request input manifest digest changed')
+        if {i['attachment_id'] for i in manifest['sources']}!={i['attachment_id'] for i in entry['images']['source']}:
+            raise ValueError('selection source identities changed')
+        return session_protocol.validate_selection(json.dumps(request['result']),request_id=request['request_id'],input_digest=request['binding']['input_digest'],sources=tuple(session_protocol.ImageIdentity(i['local_id'],i['attachment_id'],Path(i['path']),i['sha256']) for i in manifest['sources']),capabilities=caps,inventory=inventory)
 
     def _validate_review(self,request,plan):
         return session_protocol.validate_review(json.dumps(request['result']),request_id=request['request_id'],candidate_sha256=request['binding']['candidate_sha256'],plan_digest=request['binding']['plan_digest'],input_digest=request['binding']['input_digest'],review_round=request['binding']['review_round'],candidate=request['payload'].get('candidate_alias',f'candidate_{request["payload"]["attempt"]}'),infographic=plan.classification=='infographic')

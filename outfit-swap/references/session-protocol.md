@@ -15,7 +15,7 @@ python3 scripts/session_runner.py start '<exact-table-url>' --host codex --plann
 python3 scripts/session_runner.py start '<exact-table-url>' --host openclaw --planner codex-session --generator openclaw-session --reviewer codex-session --capabilities-file '<verified-openclaw-capabilities.json>' --record-limit 1
 ```
 
-`--capabilities-file` is required unless `OUTFIT_SWAP_CAPABILITIES_FILE` points to it. `--record-limit` is positive and otherwise unbounded; `--retry-failed` requires explicit failed-record retry authorization. There is no session record-concurrency or shadow-QC flag. `OUTFIT_SWAP_RUNS_ROOT`, `OUTFIT_SWAP_STATE_ROOT`, `OUTFIT_SWAP_LARK_CLI` retain their discovery roles. Complete all exact-view pagination/status/attachment-envelope checks before applying record-limit or downloading. Serial records and serial targets are enforced.
+`--capabilities-file` is required unless `OUTFIT_SWAP_CAPABILITIES_FILE` points to it. `--record-limit` is positive and otherwise unbounded; `--retry-failed` requires explicit failed-record retry authorization. There is no session record-concurrency or shadow-QC flag. `OUTFIT_SWAP_RUNS_ROOT`, `OUTFIT_SWAP_STATE_ROOT`, `OUTFIT_SWAP_LARK_CLI` retain their discovery roles. Complete all exact-view pagination/status/attachment-envelope checks before applying record-limit or downloading. Serial records and serial targets are enforced. The internal run index is not subject to the 256 KiB external JSON submission limit; large queues retain the same status, resume and completion behavior.
 
 ## Actual CLI
 
@@ -51,6 +51,8 @@ Perform one external action at a time. Stop the loop on a wait or stop; do not p
 | `completed` | Read `metrics_path` and report selected/succeeded/failed/stopped plus acceptance reasons. |
 | `stopped` | Report exact reason, preserved request/candidate and `resume` command; await restoration/manual input. |
 
+Selection IDs are resolved against the digest-verified manifest of that exact request, including a submitted infographic draft awaiting inventory. Reordering Base source attachments does not reassign those IDs; changed source sets invalidate the request, and changed source bytes require fresh selection.
+
 A generate action supplies `attempt`, `prompt_file`, `ordered_image_paths` (target first, then ordered references), `input_digests`, `backend_capabilities`, and `result_import`. Read the unchanged code-owned prompt file. An agent loop's generation branch is:
 
 ```text
@@ -78,7 +80,7 @@ Error files have exactly `outcome`, `error`, and optionally `host_task_id`. Acce
 
 `submit-image` validates readable/decodable supported raster bytes and normalizes to PNG when needed. It copies to an immutable attempt path; it does not rename a suffix to pretend conversion. Same normalized digest replay is idempotent; a conflicting digest cannot replace it. Accepted-local work drains upload/detail before any new selection/edit. Upload success followed by detail failure resumes from its receipt and never repeats upload or generation.
 
-One table has one writer across legacy/session hosts. Short OS locks protect command/state transactions, with durable ownership receipts for conflict/recovery detection. Do not launch another run or delete a receipt/lock inode. Cross-host continuation keeps the original generation backend/capability snapshot; query/import its original request, never substitute another service. A new paid cycle requires explicit retry once unresolved calls are settled. Historical outcomes/plans/digests remain intact; the working budget never resets on `resume`.
+One table has one writer across legacy/session hosts. Short OS locks protect command/state transactions, with durable ownership receipts for conflict/recovery detection. Do not launch another run or delete a receipt/lock inode. Cross-host continuation keeps the original generation backend/capability snapshot; query/import its original request, never substitute another service. A new paid cycle requires explicit retry once unresolved calls are settled. At an explicit new-cycle retry, a changed verified generation snapshot requires fresh reference selection and a new plan before dispatch; an unchanged snapshot reuses the existing plan. Historical outcomes/plans/digests remain intact; the working budget never resets on `resume`.
 
 ## Offline executable examples
 
