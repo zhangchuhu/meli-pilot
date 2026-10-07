@@ -243,6 +243,65 @@ class SessionStateTest(unittest.TestCase):
         with self.assertRaises(task_state.TaskStateError):
             self.submit({'value': 1})
 
+    def test_reconcile_cannot_discard_unresolved_generation_after_input_changes(self):
+        initial = copy.deepcopy(self.state)
+        for unknown in (False, True):
+            for sources, targets in ((['changed'], ['target']), (['s1'], ['replacement'])):
+                with self.subTest(unknown=unknown, sources=sources, targets=targets):
+                    self.state = copy.deepcopy(initial)
+                    self.generate()
+                    self.dispatch()
+                    if unknown:
+                        task_state.mark_external_unknown(self.state, target_token='target', request_id='r1', updated_at='unknown')
+                    original = copy.deepcopy(self.state)
+                    with self.assertRaisesRegex(task_state.TaskStateError, 'unresolved generation'):
+                        task_state.reconcile(self.state, source_tokens=sources, target_tokens=targets,
+                            outputs=[], run_id='changed', started_at='now', updated_at='now')
+                    self.assertEqual(self.state, original)
+                    with self.assertRaises(task_state.TaskStateError):
+                        self.generate('unapproved-second-call')
+                    self.assertFalse(self.dispatch()['should_invoke'])
+                    self.assertEqual(self.state['targets']['target']['attempts'], 1)
+
+    def test_reconcile_error_preserves_unresolved_generation_for_source_and_target_errors(self):
+        initial = copy.deepcopy(self.state)
+        cases = ((['changed'], ['target'], 'corrupt-source'),
+                 ([], ['target'], 'missing-source'),
+                 (['s1'], [], 'missing-target'),
+                 (['s1'], ['target'], 'corrupt-target'))
+        for unknown in (False, True):
+            for sources, targets, code in cases:
+                with self.subTest(unknown=unknown, code=code):
+                    self.state = copy.deepcopy(initial)
+                    self.generate()
+                    self.dispatch()
+                    if unknown:
+                        task_state.mark_external_unknown(self.state, target_token='target', request_id='r1', updated_at='unknown')
+                    original = copy.deepcopy(self.state)
+                    with self.assertRaisesRegex(task_state.TaskStateError, 'unresolved generation'):
+                        task_state.reconcile_error(self.state, source_tokens=sources, target_tokens=targets,
+                            outputs=[], run_id='error-run', started_at='now', code=code,
+                            error='invalid attachment', updated_at='now')
+                    self.assertEqual(self.state, original)
+                    self.assertFalse(self.dispatch()['should_invoke'])
+                    self.assertEqual(self.state['targets']['target']['session']['cycle'], 1)
+
+    def test_original_unknown_request_can_resolve_before_input_reconciliation(self):
+        self.generate()
+        self.dispatch()
+        task_state.mark_external_unknown(self.state, target_token='target', request_id='r1', updated_at='unknown')
+        with self.assertRaises(task_state.TaskStateError):
+            task_state.reconcile(self.state, source_tokens=['changed'], target_tokens=['target'],
+                outputs=[], run_id='changed', started_at='now', updated_at='now')
+        self.submit({'outcome': 'failed', 'error': 'confirmed prior generation failure'})
+        task_state.reconcile(self.state, source_tokens=['changed'], target_tokens=['target'],
+            outputs=[], run_id='changed', started_at='now', updated_at='now')
+        target = self.state['targets']['target']
+        self.assertEqual(target['session']['cycle'], 2)
+        self.assertEqual(target['session']['requests'][0]['status'], 'resolved')
+        self.assertEqual(target['session']['requests'][0]['result']['outcome'], 'failed')
+        self.assertEqual(target['session']['metrics']['generation_requests'], 1)
+
     def test_transaction_persists_revision_rolls_back_and_times_out_busy_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'state.json'

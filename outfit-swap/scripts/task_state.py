@@ -909,6 +909,11 @@ def reconcile(state: dict[str, Any], *, source_tokens: Iterable[str],
     source_changed = _source_identity(current_sources) != _source_identity(
         state["source_tokens"],
     )
+    if any(source_changed or token not in current_tokens
+           for token in _unresolved_generation_targets(state)):
+        raise TaskStateError(
+            "cannot reconcile changed inputs while an unresolved generation requires original result import",
+        )
     run_id = _nonempty_string(run_id, "run_id")
     started_at = _nonempty_string(started_at, "started_at")
     updated_at = _nonempty_string(updated_at, "updated_at")
@@ -1080,6 +1085,10 @@ def reconcile_error(
     run_id = _nonempty_string(run_id, "run_id")
     started_at = _nonempty_string(started_at, "started_at")
     record_error_value = _record_error_value(code, error, updated_at)
+    if _unresolved_generation_targets(state):
+        raise TaskStateError(
+            "cannot reconcile record error while an unresolved generation requires original result import",
+        )
 
     candidate = copy.deepcopy(state)
     source_changed = _source_identity(current_sources) != _source_identity(
@@ -2165,7 +2174,19 @@ def mark_external_unknown(state: dict, *, target_token: str, request_id: str, up
     return copy.deepcopy(request)
 
 
+def _unresolved_generation_targets(state: dict) -> list[str]:
+    """Find dispatched generation claims whose outcomes remain unconfirmed."""
+    return [token for token, target in state['targets'].items()
+            if any(request['kind'] == 'generate_candidate'
+                   and request['dispatched_at'] is not None and request['result'] is None
+                   for request in target['session']['requests'])]
+
+
 def _next_session_cycle(session: dict) -> dict:
+    if any(request['kind'] == 'generate_candidate'
+           and request['dispatched_at'] is not None and request['result'] is None
+           for request in session['requests']):
+        raise TaskStateError('cannot start another cycle while generation is unresolved')
     result = copy.deepcopy(session)
     for request in result['requests']:
         if request['status'] not in ('resolved', 'stale'):
