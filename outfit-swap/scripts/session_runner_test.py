@@ -54,7 +54,7 @@ class BaseTransport:
         self.downloads.append(kw['token'])
         shutil.copyfile(self.image, kw['output'])
     def upload_attachment(self, **kw):
-        entry = {'file_token': 'uploaded_1', 'name': Path(kw['file']).name}
+        entry = {'file_token': f'uploaded_{len(self.outputs)+1}', 'name': Path(kw['file']).name}
         self.outputs.append(entry)
         return entry
     def get_record(self, **kw):
@@ -181,6 +181,64 @@ class SessionRunnerTest(unittest.TestCase):
         self.assertFalse(task_state.table_claim_path(self.root/'state','app_exact','tbl_exact').exists())
         retry=self.start(retry_failed=True)
         self.assertEqual(retry['selected'],1)
+
+    def test_terminal_record_error_keeps_unresolved_request_ownership(self):
+        rid=self.start()['run_id']
+        select=self.engine.next(rid)
+        path=self.engine._index(rid)['queue'][0]['state_file']
+        pending=task_state.load_state(path)
+        task_state.record_error(pending,code='external-call',error='terminal input error',updated_at=runner.now())
+        with self.assertRaisesRegex(task_state.TaskStateError,'owned by another'):
+            task_state.assert_session_owner(pending,'another-run')
+        self.submit(rid,select,'plan',self.selection(select))
+        generate=self.engine.next(rid)
+        self.engine.dispatch(rid,generate['request_id'])
+        error=self.root/'unknown-error.json';error.write_text(json.dumps({'outcome':'unknown','error':'tool disconnected'}))
+        self.engine.report_error(rid,generate['request_id'],error)
+        pending=task_state.load_state(path)
+        task_state.record_error(pending,code='external-call',error='terminal input error',updated_at=runner.now())
+        self.assertIsNone(pending['current_target'])
+        self.assertIsNotNone(pending['targets']['target_1']['session']['external_request'])
+        with self.assertRaisesRegex(task_state.TaskStateError,'owned by another'):
+            task_state.assert_session_owner(pending,'another-run')
+
+    def test_terminal_multi_target_failure_allows_retry_and_processes_unstarted_target(self):
+        self.base=self.engine.base_factory(self.root)
+        self.base.records[0]['fields']['爆款图'].append({'file_token':'target_2','name':'second.png'})
+        rid,g=self.generation()
+        for _ in (1,2,3):
+            self.confirmed_failure(rid,g)
+            g=self.engine.next(rid)
+        self.assertEqual((g['action'],g['failed'],g['stopped']),('completed',1,0))
+        state=task_state.load_state(self.engine._index(rid)['queue'][0]['state_file'])
+        self.assertEqual(state['targets']['target_2']['status'],'pending')
+        self.assertEqual(state['targets']['target_2']['attempts'],0)
+        self.assertIsNotNone(state['record_error'])
+        self.assertEqual(self.base.status,['失败'])
+        self.assertFalse(task_state.table_claim_path(self.root/'state','app_exact','tbl_exact').exists())
+        try:
+            retry=self.start(retry_failed=True)['run_id']
+        except task_state.TaskStateError as error:
+            self.fail(f'terminal canonical record must permit explicit retry: {error}')
+        action=self.engine.next(retry)
+        for token in ('target_1','target_2'):
+            if action['action']=='select_references':
+                self.submit(retry,action,'plan',self.selection(action))
+                action=self.engine.next(retry)
+            self.assertEqual(action['action'],'generate')
+            self.assertEqual(action['attempt'],1)
+            self.assertEqual(Path(action['ordered_image_paths'][0]).name,
+                next(Path(image['path']).name for image in self.engine._index(retry)['queue'][0]['images']['target']
+                     if image['attachment_id']==token))
+            qc_action=self.import_candidate(retry,action)
+            self.submit(retry,qc_action,'qc',self.review(qc_action))
+            action=self.engine.next(retry)
+        self.assertEqual((action['action'],action['succeeded']),('completed',1))
+        state=task_state.load_state(self.engine._index(retry)['queue'][0]['state_file'])
+        self.assertEqual([state['targets'][token]['status'] for token in ('target_1','target_2')],['success','success'])
+        self.assertEqual(state['targets']['target_2']['attempts'],1)
+        self.assertEqual(len(self.base.outputs),2)
+        self.assertEqual(self.base.status,['成功'])
 
     def test_exhausted_failure_advances_to_next_queued_record(self):
         self.base=self.engine.base_factory(self.root)

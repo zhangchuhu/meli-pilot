@@ -2256,7 +2256,10 @@ def assert_session_owner(state: dict, run_id: str) -> None:
     """Persistent session checkpoints claim a record until terminal completion."""
     _validate_state(state)
     claimed = any(target['session']['requests'] for target in state['targets'].values())
-    unfinished = any(target['status'] not in ('success', 'failed') for target in state['targets'].values())
+    # Terminal record errors also finish records with unstarted targets.
+    # A current attempt or any unresolved request still retains ownership.
+    unfinished = state['current_target'] is not None or (state['record_error'] is None and any(
+        target['status'] not in ('success', 'failed') for target in state['targets'].values()))
     unresolved = any(target['session']['external_request'] is not None for target in state['targets'].values())
     if claimed and (unfinished or unresolved) and state['run_id'] != run_id:
         raise TaskStateError('canonical record is owned by another active session run')
