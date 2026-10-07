@@ -1266,10 +1266,17 @@ def record_local_acceptance(
         state: dict[str, Any], *, target_token: str, artifact_name: str,
         name: str, updated_at: str,
 ) -> dict[str, Any]:
-    """Durably record accepted local QC before any upload side effect."""
+    """Accept a verified local candidate, including a closed exhausted cycle.
+
+    A confirmed failed third attempt stays finished when an earlier candidate
+    wins. Unresolved external work and record errors cannot use this path.
+    """
     _validate_state(state)
     target = _require_target(state, target_token)
-    if target["status"] != "running" or state["current_target"] != target_token:
+    closed_budget = (target["status"] == "failed" and target["attempts"] == MAX_ATTEMPTS
+                     and state["current_target"] is None and state["record_error"] is None
+                     and target["session"]["external_request"] is None)
+    if not closed_budget and (target["status"] != "running" or state["current_target"] != target_token):
         raise TaskStateError(f"target attempt is not running: {target_token}")
     active = target["attempt_history"][-1]
     artifact_name = _nonempty_string(artifact_name, "artifact_name")
@@ -1302,11 +1309,12 @@ def record_local_acceptance(
         == (selected["run_id"], selected["artifact_name"])
     )
     if accepted_selected is not accepted_active:
-        _finish_running_history(
-            accepted_target, outcome="failed",
-            error=_sanitize_error("not selected; lower garment-reference similarity"),
-            updated_at=updated_at,
-        )
+        if not closed_budget:
+            _finish_running_history(
+                accepted_target, outcome="failed",
+                error=_sanitize_error("not selected; lower garment-reference similarity"),
+                updated_at=updated_at,
+            )
         accepted_selected["outcome"] = "accepted-local"
         accepted_selected["finished_at"] = updated_at
         accepted_selected["error"] = None
@@ -1314,10 +1322,13 @@ def record_local_acceptance(
         for field in ("classification", "reference_tokens", "prompt_sha256", "model"):
             accepted_target[field] = copy.deepcopy(accepted_selected[field])
     else:
-        _finish_running_history(
-            accepted_target, outcome="accepted-local", error=None,
-            updated_at=updated_at,
-        )
+        if closed_budget:
+            accepted_selected.update(outcome="accepted-local", finished_at=updated_at, error=None, output=None)
+        else:
+            _finish_running_history(
+                accepted_target, outcome="accepted-local", error=None,
+                updated_at=updated_at,
+            )
     accepted_target["status"] = "accepted-local"
     accepted_target["local_acceptance"] = {
         "run_id": accepted_selected["run_id"],
@@ -2416,7 +2427,9 @@ def release_table_run(state_root: str | Path, base_token: str, table_id: str,
             if unused and any(t['session']['requests'] for t in state['targets'].values()):
                 return False
             if receipt['kind'] == 'session' and not unused:
-                if any(state['targets'][t]['status'] not in ('success', 'failed') for t in state['target_tokens']):
+                # Record input errors are terminal even with unstarted targets.
+                # Active/unknown paid work was rejected above.
+                if state['record_error'] is None and any(state['targets'][t]['status'] not in ('success', 'failed') for t in state['target_tokens']):
                     return False
         path.unlink()
         _fsync_directory(path.parent)

@@ -108,6 +108,167 @@ class SessionRunnerTest(unittest.TestCase):
         r=qc(a['candidate_alias'], score);r['confidence']=confidence
         return {'schema_version':1,'request_id':a['request_id'], 'candidate_sha256':a['candidate_sha256'],
             'plan_digest':a['plan_digest'], 'input_digest':a['input_digest'], 'review_round':a['review_round'], 'report':r}
+    def confirmed_failure(self, rid, action):
+        self.engine.dispatch(rid, action['request_id'])
+        error=self.root/'confirmed-error.json'
+        error.write_text(json.dumps({'outcome':'failed','error':'confirmed renderer failure'}))
+        self.engine.report_error(rid,action['request_id'],error)
+
+    def failed_third_comparison(self):
+        rid,g=self.generation()
+        for _ in (1,2):
+            a=self.import_candidate(rid,g)
+            self.submit(rid,a,'qc',self.review(a,score=70))
+            g=self.engine.next(rid)
+        self.confirmed_failure(rid,g)
+        return rid,self.engine.next(rid)
+
+    def test_retry_run_resume_preserves_paid_cycle_and_analysis(self):
+        self.base=self.engine.base_factory(self.root)
+        self.base.status=['失败']
+        rid=self.start(retry_failed=True)['run_id']
+        plan=self.engine.next(rid)
+        self.submit(rid,plan,'plan',self.selection(plan))
+        g=self.engine.next(rid)
+        self.confirmed_failure(rid,g)
+        entry=self.engine._index(rid)['queue'][0]
+        before=task_state.load_state(entry['state_file'])['targets']['target_1']
+        resumed=self.engine.resume(rid)
+        after=task_state.load_state(entry['state_file'])['targets']['target_1']
+        self.assertEqual(after['attempts'],1,'resume must not reset spent budget')
+        self.assertEqual(after['session']['cycle'],before['session']['cycle'])
+        self.assertEqual(after['target_plan'],before['target_plan'])
+        self.assertEqual(resumed['attempt'],2)
+        for ordinal in (2,3):
+            self.confirmed_failure(rid,resumed)
+            resumed=self.engine.resume(rid)
+            if ordinal==2:self.assertEqual(resumed['attempt'],3)
+        self.assertEqual(resumed['action'],'completed')
+        self.assertEqual(resumed['metrics']['generation_requests'],3)
+
+    def test_failed_third_comparison_replays_across_resume_and_corrections(self):
+        rid,a=self.failed_third_comparison()
+        self.assertEqual(a['action'],'compare_candidates')
+        try:
+            replay=self.engine.next(rid)
+        except ValueError as error:
+            self.fail(f'pending comparison must replay, not consume null result: {error}')
+        self.assertEqual(replay['request_id'],a['request_id'])
+        self.assertEqual(self.engine.resume(rid)['request_id'],a['request_id'])
+        bad=self.root/'bad-comparison.json';bad.write_text('{}')
+        self.assertFalse(self.engine.submit('comparison',rid,a['request_id'],bad)['accepted'])
+        replay=self.engine.next(rid)
+        self.assertEqual(replay['request_id'],a['request_id'])
+        self.assertTrue(replay['validation_errors'])
+        error=self.root/'unavailable.json';error.write_text(json.dumps({'outcome':'unavailable','error':'reviewer unavailable'}))
+        self.engine.report_error(rid,a['request_id'],error)
+        replay=self.engine.resume(rid)
+        self.assertEqual(replay['action'],'stopped')
+        self.assertEqual(replay['request_id'],a['request_id'])
+        self.assertEqual(replay['reason'],'comparison_unsettled')
+        self.assertEqual(self.engine.status(rid)['metrics']['generation_requests'],3)
+
+    def test_all_confirmed_generation_failures_terminalize_and_release_claim(self):
+        rid,g=self.generation()
+        for ordinal in (1,2,3):
+            self.confirmed_failure(rid,g)
+            g=self.engine.next(rid)
+            if ordinal<3:self.assertEqual(g['attempt'],ordinal+1)
+        self.assertEqual(g['action'],'completed')
+        self.assertEqual((g['failed'],g['stopped']),(1,0))
+        self.assertEqual(self.base.status,['失败'])
+        self.assertTrue(self.base.detail)
+        self.assertFalse(task_state.table_claim_path(self.root/'state','app_exact','tbl_exact').exists())
+        retry=self.start(retry_failed=True)
+        self.assertEqual(retry['selected'],1)
+
+    def test_exhausted_failure_advances_to_next_queued_record(self):
+        self.base=self.engine.base_factory(self.root)
+        second=copy.deepcopy(self.base.records[0]);second['record_id']='rec_2'
+        self.base.records.append(second)
+        rid,g=self.generation()
+        for _ in (1,2,3):
+            self.confirmed_failure(rid,g)
+            g=self.engine.next(rid)
+        self.assertEqual((g['action'],g['record_id']),('select_references','rec_2'))
+        index=self.engine._index(rid)
+        self.assertEqual(index['queue'][0]['terminal'],'failed')
+        self.assertIsNone(index['queue'][1]['terminal'])
+        status=self.engine.status(rid)
+        self.assertEqual((status['failed'],status['stopped']),(1,1))
+        self.assertEqual(self.base.status,['失败'])
+        self.assertTrue(task_state.table_claim_path(self.root/'state','app_exact','tbl_exact').exists())
+        self.assertEqual(self.engine.next(rid)['request_id'],g['request_id'])
+
+    def test_missing_source_terminalizes_record_instead_of_waiting(self):
+        self.base=self.engine.base_factory(self.root)
+        self.base.records[0]['fields']['原图']=[]
+        rid=self.start()['run_id']
+        result=self.engine.next(rid)
+        self.assertEqual(result['action'],'completed')
+        self.assertEqual((result['failed'],result['stopped']),(1,0))
+        self.assertEqual(self.base.status,['失败'])
+        self.assertEqual(result['metrics'].get('generation_requests',0),0)
+        self.assertFalse(task_state.table_claim_path(self.root/'state','app_exact','tbl_exact').exists())
+
+    def test_changed_prior_artifact_is_excluded_from_comparison(self):
+        rid,g=self.generation()
+        for ordinal in (1,2):
+            a=self.import_candidate(rid,g)
+            self.submit(rid,a,'qc',self.review(a,score=70))
+            if ordinal==1:earlier=Path(a['candidate'])
+            g=self.engine.next(rid)
+        _write_png(earlier,width=70)
+        comparison=self.import_candidate(rid,g)
+        self.assertEqual(set(comparison['candidate_digests']),{'candidate_2','candidate_3'})
+        data={'schema_version':1,'request_id':comparison['request_id'],'input_digest':comparison['input_digest'],
+            'plan_digest':comparison['plan_digest'],'candidate_digests':comparison['candidate_digests'],
+            'comparison':{'schema_version':1,'candidates':[qc('candidate_2',80),qc('candidate_3',75)],
+            'ranking':['candidate_2','candidate_3'],'selected_alias':'candidate_2'}}
+        self.submit(rid,comparison,'comparison',data)
+        self.assertEqual(self.engine.next(rid)['action'],'completed')
+        state=task_state.load_state(self.engine._index(rid)['queue'][0]['state_file'])
+        accepted=state['targets']['target_1']['selection_reason']
+        self.assertNotEqual(accepted['artifact_name'],earlier.name)
+
+    def test_changed_candidate_after_comparison_submission_cannot_finalize(self):
+        rid,g=self.generation()
+        for _ in (1,2):
+            a=self.import_candidate(rid,g)
+            self.submit(rid,a,'qc',self.review(a,score=70))
+            g=self.engine.next(rid)
+        a=self.import_candidate(rid,g)
+        data={'schema_version':1,'request_id':a['request_id'],'input_digest':a['input_digest'],
+            'plan_digest':a['plan_digest'],'candidate_digests':a['candidate_digests'],
+            'comparison':{'schema_version':1,'candidates':[qc('candidate_1',80),qc('candidate_2',75),qc('candidate_3',70)],
+            'ranking':['candidate_1','candidate_2','candidate_3'],'selected_alias':'candidate_1'}}
+        self.submit(rid,a,'comparison',data)
+        earlier=Path(next(c['path'] for c in a['candidates'] if c['alias']=='candidate_1'))
+        original=earlier.read_bytes();_write_png(earlier,width=70)
+        try:
+            result=self.engine.next(rid)
+        except ValueError as error:
+            self.fail(f'changed original comparison input should stop safely: {error}')
+        self.assertEqual(result['action'],'stopped')
+        self.assertEqual(result['reason'],'candidate_digest_changed')
+        self.assertEqual(self.base.outputs,[])
+        self.assertEqual(self.engine.status(rid)['metrics']['generation_requests'],3)
+        earlier.write_bytes(original)
+        self.assertEqual(self.engine.resume(rid)['action'],'completed')
+
+    def test_failed_third_selection_preserves_confirmed_failure_history(self):
+        rid,a=self.failed_third_comparison()
+        entry=self.engine._index(rid)['queue'][0]
+        before=task_state.load_state(entry['state_file'])['targets']['target_1']['attempt_history'][-1]
+        data={'schema_version':1,'request_id':a['request_id'],'input_digest':a['input_digest'],
+            'plan_digest':a['plan_digest'],'candidate_digests':a['candidate_digests'],
+            'comparison':{'schema_version':1,'candidates':[qc('candidate_1',80),qc('candidate_2',75)],
+            'ranking':['candidate_1','candidate_2'],'selected_alias':'candidate_1'}}
+        self.submit(rid,a,'comparison',data)
+        self.assertEqual(self.engine.next(rid)['action'],'completed')
+        after=task_state.load_state(entry['state_file'])['targets']['target_1']['attempt_history'][-1]
+        self.assertEqual(after,before,'best-of-budget acceptance must not rewrite failed attempt evidence')
+
     def test_repeated_next_dispatch_and_unknown_never_regenerate(self):
         rid,g=self.generation()
         self.assertEqual(self.engine.next(rid)['request_id'],g['request_id'])
@@ -259,9 +420,9 @@ class SessionRunnerTest(unittest.TestCase):
         self.assertFalse(result['accepted'])
         self.assertEqual(self.engine.next(rid)['action'],'select_references')
 
-    def test_real_cli_restarts_complete_without_ark_or_doubao(self):
+    def cli_fixture(self, status=('未开始',)):
         import subprocess,sys
-        remote=self.root/'remote.json';remote.write_text(json.dumps({'outputs':[],'detail':'','status':['未开始']}))
+        remote=self.root/'remote.json';remote.write_text(json.dumps({'outputs':[],'detail':'','status':list(status)}))
         fake=self.root/'lark-cli'
         fake.write_text('''#!/usr/bin/env python3
 import json,os,pathlib,shutil,sys
@@ -287,6 +448,28 @@ else:raise SystemExit(8)
             result=subprocess.run([sys.executable,'scripts/session_runner.py',*args],cwd=Path(__file__).resolve().parents[1],env=env,text=True,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)
             return json.loads(result.stdout)
+        return cli,remote
+
+    def test_retry_resume_across_cli_processes_preserves_budget(self):
+        cli,remote=self.cli_fixture(status=['失败'])
+        rid=cli('start',URL,'--host','codex','--planner','codex-session','--generator','codex-session',
+            '--reviewer','codex-session','--capabilities-file',str(self.capfile),'--retry-failed')['run_id']
+        a=cli('next','--run-id',rid)
+        resultfile=self.root/'cli-result.json';resultfile.write_text(json.dumps(self.selection(a)))
+        cli('submit-plan','--run-id',rid,'--request-id',a['request_id'],'--result-file',str(resultfile))
+        for ordinal in (1,2,3):
+            g=cli('resume','--run-id',rid)
+            self.assertEqual(g['attempt'],ordinal)
+            self.assertTrue(cli('dispatch','--run-id',rid,'--request-id',g['request_id'])['should_invoke'])
+            resultfile.write_text(json.dumps({'outcome':'failed','error':'confirmed tool failure'}))
+            cli('report-error','--run-id',rid,'--request-id',g['request_id'],'--error-file',str(resultfile))
+        completed=cli('resume','--run-id',rid)
+        self.assertEqual((completed['action'],completed['failed'],completed['stopped']),('completed',1,0))
+        self.assertEqual(completed['metrics']['generation_requests'],3)
+        self.assertEqual(json.loads(remote.read_text())['status'],['失败'])
+
+    def test_real_cli_restarts_complete_without_ark_or_doubao(self):
+        cli,remote=self.cli_fixture()
         rid=cli('start',URL,'--host','codex','--planner','codex-session','--generator','codex-session','--reviewer','codex-session','--capabilities-file',str(self.capfile),'--record-limit','1')['run_id']
         a=cli('next','--run-id',rid)
         self.assertEqual(a['request_id'],cli('next','--run-id',rid)['request_id'])

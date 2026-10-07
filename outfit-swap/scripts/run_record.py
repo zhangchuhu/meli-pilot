@@ -12,11 +12,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 try:
-    from scripts import image_qc, prompt_builder, task_state, vision_qc
+    from scripts import image_qc, pipeline_steps, prompt_builder, task_state, vision_qc
     from scripts.ark_vision_qc import QCReviewResult
     from scripts.finalize_target import FinalizeRequest
 except ImportError:  # pragma: no cover - direct script-directory execution
     import image_qc  # type: ignore[no-redef]
+    import pipeline_steps
     import prompt_builder  # type: ignore[no-redef]
     import task_state  # type: ignore[no-redef]
     import vision_qc  # type: ignore[no-redef]
@@ -556,77 +557,26 @@ def _apply_candidate_qc(
     else:
         report = persisted
 
-    if services.qc_mode == "shadow":
-        observed_accept = vision_qc.early_accept(
-            report, infographic=plan.classification == "infographic",
-        )
-        observed_defect = vision_qc.correction_for(report)
-        state = task_state.load_state(state_file)
-        task_state.record_selection_reason(state, target_index, {
-            "artifact_name": active["artifact_name"],
-            "artifact_sha256": digest,
-            "attempt": active["attempt"],
-            "reason": "shadow QC observation; deterministic candidate acceptance",
-        })
-        task_state.save_state(state_file, state)
-        _event(
-            services, "qc_finished", record_id=context.record_id,
-            target_id=token, run_id=active["run_id"], attempt=active["attempt"],
-            status="early_accept" if observed_accept else "reject",
-            phase="qc", candidate_digest=digest,
-            scores=_event_scores(report),
-            **(
-                {"defect": observed_defect.value}
-                if observed_defect is not None else {}
-            ),
-        )
-        return _finalize_candidate(
-            context, state_file, target_index, candidate, digest, services,
-        ) or "completed"
-
-    if active["attempt"] >= task_state.MAX_ATTEMPTS:
-        return _select_after_third_attempt(
-            context, state_file, target_index, plan, services,
-        )
-    if vision_qc.early_accept(
-            report, infographic=plan.classification == "infographic",
-    ):
-        state = task_state.load_state(state_file)
-        task_state.record_selection_reason(state, target_index, {
-            "artifact_name": active["artifact_name"],
-            "artifact_sha256": digest,
-            "attempt": active["attempt"],
-            "reason": "early full-QC acceptance",
-        })
-        task_state.save_state(state_file, state)
-        _event(
-            services, "qc_finished", record_id=context.record_id,
-            target_id=token, run_id=active["run_id"], attempt=active["attempt"],
-            status="early_accept", phase="qc", candidate_digest=digest,
-            scores=_event_scores(report),
-        )
-        return _finalize_candidate(
-            context, state_file, target_index, candidate, digest, services,
-        ) or "completed"
-
+    state = task_state.load_state(state_file)
+    decision = pipeline_steps.apply_qc(
+        state, target_index, pipeline_steps.Candidate(active, candidate, digest),
+        report, infographic=plan.classification == "infographic",
+        updated_at=_timestamp(services), shadow=services.qc_mode == "shadow", checkpoint_local=False,
+    )
+    task_state.save_state(state_file, state)
+    if decision == "compare":
+        return _select_after_third_attempt(context, state_file, target_index, plan, services)
     defect = vision_qc.correction_for(report)
+    observed_accept = vision_qc.early_accept(report, infographic=plan.classification == "infographic")
     _event(
         services, "qc_finished", record_id=context.record_id,
         target_id=token, run_id=active["run_id"], attempt=active["attempt"],
-        status="reject", phase="qc", candidate_digest=digest,
-        scores=_event_scores(report),
-        **({"defect": defect.value} if defect is not None else {}),
+        status="early_accept" if observed_accept else "reject", phase="qc",
+        candidate_digest=digest, scores=_event_scores(report),
+        **({"defect": defect.value} if defect is not None and not observed_accept else {}),
     )
-    state = task_state.load_state(state_file)
-    task_state.record_failure(
-        state, target_token=token,
-        error=(
-            "automatic QC rejected candidate"
-            if defect is None else f"automatic QC rejected candidate: {defect.value}"
-        ),
-        updated_at=_timestamp(services),
-    )
-    task_state.save_state(state_file, state)
+    if decision == "accepted":
+        return _finalize_candidate(context, state_file, target_index, candidate, digest, services) or "completed"
     _event(
         services, "retry_decided", record_id=context.record_id,
         target_id=token, run_id=active["run_id"], attempt=active["attempt"],
@@ -802,12 +752,13 @@ def _select_after_third_attempt(
     attempts: dict[str, int] = {}
     paths: dict[str, Path] = {}
     digests: dict[str, str] = {}
-    for history in task_state.current_attempt_cycle(state, target_index):
-        candidate = _artifact_path(context, history, services)
-        try:
-            digest = _validate_candidate(candidate, history, target)
-        except (OSError, image_qc.ImageQCError, RecordWorkerError):
-            continue
+    candidates = pipeline_steps.collect_candidates(
+        state, target_index, lambda history: _artifact_path(context, history, services),
+    )
+    for candidate_identity in candidates:
+        history = candidate_identity.history
+        candidate = candidate_identity.path
+        digest = candidate_identity.sha256
         report = _persisted_report(target, history, digest)
         if report is None:
             report = _request_qc(
@@ -824,11 +775,11 @@ def _select_after_third_attempt(
         attempts[report.candidate] = history["attempt"]
         paths[report.candidate] = candidate
         digests[report.candidate] = digest
-    if not reports:
-        return _terminal_external_call(
-            state_file, task_state.load_state(state_file), services,
-            "third attempt has no complete decodable current-cycle candidate",
-        )
+    if not candidates:
+        state = task_state.load_state(state_file)
+        pipeline_steps.select_exhausted(state, target_index, candidates, updated_at=_timestamp(services))
+        task_state.save_state(state_file, state)
+        return "failed"
     compare = getattr(services.qc, "compare", None)
     comparison = None
     if callable(compare):
@@ -852,31 +803,14 @@ def _select_after_third_attempt(
             return "stopped"
         _event(services, "comparative_qc_finished", record_id=context.record_id,
                target_id=token, status="success", phase="qc", ark_request_count=1)
-        alias_to_report = dict(zip(aliases, reports, strict=True))
-        selected = alias_to_report[comparison.selected_alias]
-    else:
-        selected = vision_qc.select_best(reports, attempts)
-    selected_attempt = attempts[selected.candidate]
-    selected_digest = digests[selected.candidate]
     state = task_state.load_state(state_file)
-    task_state.record_selection_reason(state, target_index, {
-        "artifact_name": selected.candidate,
-        "artifact_sha256": selected_digest,
-        "attempt": selected_attempt,
-        "reason": ("verified comparative garment-first selection" if comparison else
-                   "third-attempt garment-first lexicographic selection"),
-        "scores": _event_scores(selected),
-        **({"aliases": list(aliases), "model_order": list(comparison.ranking),
-            "verified_local_order": list(comparison.ranking),
-            "comparative_reports": [{
-                "attempt": int(report.candidate.removeprefix("candidate_")),
-                "report": _report_payload(
-                    {"attempt": int(report.candidate.removeprefix("candidate_")),
-                     "artifact_name": report.candidate}, "0" * 64, report,
-                )["report"],
-            } for report in comparison.reports]}
-           if comparison else {}),
-    })
+    selected_candidate = pipeline_steps.select_exhausted(
+        state, target_index, candidates, updated_at=_timestamp(services),
+        comparison=comparison, reports=reports, checkpoint_local=False,
+    )
+    selected = next(report for report in reports if report.candidate == selected_candidate.path.name)
+    selected_attempt = selected_candidate.history['attempt']
+    selected_digest = selected_candidate.sha256
     task_state.save_state(state_file, state)
     _event(
         services, "third_attempt_selected", record_id=context.record_id,
@@ -983,20 +917,10 @@ def _artifact_path(
 def _validate_candidate(
         candidate: Path, history: dict[str, Any], target: dict[str, Any],
 ) -> str:
-    if candidate.name != history["artifact_name"]:
-        raise RecordWorkerError("candidate name does not match attempt history")
-    image_qc.validate_decodable_raster(candidate)
-    digest = _sha256(candidate)
-    for payload in target["qc_reports"]:
-        artifact_name = payload.get("artifact_name")
-        report = payload.get("report")
-        if artifact_name is None and isinstance(report, dict):
-            artifact_name = report.get("candidate")
-        if artifact_name == history["artifact_name"]:
-            recorded = payload.get("artifact_sha256", payload.get("artifact_digest"))
-            if recorded != digest:
-                raise RecordWorkerError("candidate digest changed after QC")
-    return digest
+    try:
+        return pipeline_steps.validate_candidate(candidate, history, target)
+    except pipeline_steps.CandidateError as error:
+        raise RecordWorkerError(str(error)) from error
 
 
 def _sha256(path: Path) -> str:
@@ -1010,29 +934,7 @@ def _sha256(path: Path) -> str:
 def _report_payload(
         history: dict[str, Any], digest: str, report: vision_qc.QCReport,
 ) -> dict[str, Any]:
-    return {
-        "attempt": history["attempt"],
-        "artifact_name": history["artifact_name"],
-        "artifact_sha256": digest,
-        "report": {
-            "schema_version": 1,
-            "candidate": report.candidate,
-            "scores": _report_scores(report),
-            "critical_defects": [item.value for item in report.critical_defects],
-            "primary_defect": (
-                None if report.primary_defect is None else report.primary_defect.value
-            ),
-            "evidence": [],
-            "confidence": report.confidence,
-            "decision": report.decision,
-            "exact_text": report.exact_text,
-            "added_text": None if report.added_text is None else list(report.added_text),
-            "missing_text": None if report.missing_text is None else list(report.missing_text),
-            "instances_exact": report.instances_exact,
-            "panel_count_exact": report.panel_count_exact,
-            "panel_layout_exact": report.panel_layout_exact,
-        },
-    }
+    return pipeline_steps.report_payload(history, digest, report)
 
 
 def _persisted_report(
@@ -1098,25 +1000,7 @@ def _migrate_persisted_qc_body(body: dict[str, Any], *, infographic: bool) -> di
 
 
 def _event_scores(report: vision_qc.QCReport) -> dict[str, int]:
-    scores = {
-        "garment_construction": report.scores.garment_construction,
-        "color_material": report.scores.color_material,
-        "garment_details": report.scores.garment_details,
-        "target_preservation": report.scores.target_preservation,
-    }
-    if report.scores.text_layout is not None:
-        scores["text_layout"] = report.scores.text_layout
-    return scores
-
-
-def _report_scores(report: vision_qc.QCReport) -> dict[str, int | None]:
-    return {
-        "garment_construction": report.scores.garment_construction,
-        "color_material": report.scores.color_material,
-        "garment_details": report.scores.garment_details,
-        "target_preservation": report.scores.target_preservation,
-        "text_layout": report.scores.text_layout,
-    }
+    return pipeline_steps.scores(report)
 
 
 def _record_error(
@@ -1133,9 +1017,8 @@ def _terminal_external_call(
         state_file: Path, state: dict[str, Any], services: RecordServices,
         message: str,
 ) -> str:
-    _record_error(
-        state_file, state, services, code="external-call", message=message,
-    )
+    pipeline_steps.terminal_failure(state, updated_at=_timestamp(services), message=message)
+    task_state.save_state(state_file, state)
     return "failed"
 
 

@@ -20,7 +20,7 @@ from pathlib import Path
 
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts import image_qc, infographic_text, payload_security, prompt_builder, session_protocol, task_state, vision_qc
+from scripts import pipeline_steps, image_qc, infographic_text, payload_security, prompt_builder, session_protocol, task_state, vision_qc
 from scripts.generation_capabilities import GenerationCapabilities
 from scripts.finalize_target import FinalizeRequest
 from scripts.run_record import RecordContext, RecordResult, _prompt_for_attempt, _report_payload
@@ -338,7 +338,7 @@ class SessionRunner:
                         write_json(Path(entry['task_dir'])/'requests'/('finalized-'+path.name+'.json'),{'candidate_sha256':dig,'finalized_at':now()})
                         continue
                     state=task_state.load_state(entry['state_file'])
-                    status=('success' if all(t['status']=='success' for t in state['targets'].values()) else 'failed' if all(t['status'] in ('success','failed') for t in state['targets'].values()) else 'pending')
+                    status=pipeline_steps.record_status(state)
                     if status in ('success','failed'):
                         context=RecordContext(Path(entry['task_dir']),entry['record_id'],tuple(range(len(state['target_tokens']))))
                         finalizer=RecordFinalizerAdapter(base=base.scoped(adapter.record_base_scope(context,scope,schema)),app_token=scope.app_token,table_id=scope.table_id,output_field_id=schema.field('输出图').field_id,status_field_id=schema.field('任务状态').field_id,detail_field_id=schema.field('处理明细').field_id,clock=now,qc_mode='automatic')
@@ -362,8 +362,18 @@ class SessionRunner:
                     path=Path(entry['task_dir'])/'generated_images'/accepted['artifact_name']
                     checkpoint=Path(entry['task_dir'])/'requests'/('finalized-'+accepted['artifact_name']+'.json')
                     if checkpoint.exists():continue
-                    return None,(token,path,sha(path))
-            if state['record_error'] is not None:return self._stopped(index,entry,state['record_error']['code']),None
+                    history=next(h for h in t['attempt_history'] if h['artifact_name']==accepted['artifact_name'])
+                    try:dig=pipeline_steps.validate_candidate(path,history,t)
+                    except (OSError,image_qc.ImageQCError,pipeline_steps.CandidateError):
+                        return self._stopped(index,entry,'candidate_digest_changed'),None
+                    return None,(token,path,dig)
+            if state['record_error'] is not None:return None,None
+            # Replay every unresolved action before consuming a failed-budget comparison.
+            for token in state['target_tokens']:
+                session=state['targets'][token]['session']
+                if session['external_request']:
+                    req=next(r for r in session['requests'] if r['request_id']==session['external_request'])
+                    return self._action(index,entry,token,req),None
             for t in state['target_tokens']:
                 failed=state['targets'][t]
                 if failed['status']=='failed' and failed['attempts']>=3 and failed['session']['requests'] and failed['target_plan'] is not None:
@@ -371,9 +381,6 @@ class SessionRunner:
             tokens=[t for t in state['target_tokens'] if state['targets'][t]['status'] not in ('success','failed')]
             if not tokens:return None,None
             token=state['current_target'] or tokens[0];target=state['targets'][token];session=target['session']
-            if session['external_request']:
-                req=next(r for r in session['requests'] if r['request_id']==session['external_request'])
-                return self._action(index,entry,token,req),None
             manifest=self._manifest(entry,token)
             caps=GenerationCapabilities.from_dict(index['capabilities']['generation'])
             if target['target_plan'] is None:
@@ -436,11 +443,9 @@ class SessionRunner:
                     return self._action(index,entry,token,req),None
             payload=_report_payload(active,artifact['sha256'],final)
             payload['source']='codex-session';payload['report']['evidence']=reviews[-1]['result']['report']['evidence']
-            task_state.record_qc_report(state,state['target_tokens'].index(token),payload)
-            if vision_qc.early_accept(final,infographic=plan.classification=='infographic'):
-                task_state.record_selection_reason(state,state['target_tokens'].index(token),{'strategy':'early_qc_pass','selected_alias':candidate['alias'],'review_source':'codex-session'})
-                self._accept(state,token,path)
-            else:task_state.record_failure(state,target_token=token,error='automatic QC rejected candidate',updated_at=now())
+            pipeline_steps.apply_qc(state,state['target_tokens'].index(token),
+                pipeline_steps.Candidate(active,path,artifact['sha256']),final,
+                infographic=plan.classification=='infographic',updated_at=now(),payload=payload,source='codex-session')
             return None,None
 
     def _review_request(self,state,entry,token,manifest,plan,active,round_,reports=None):
@@ -448,34 +453,30 @@ class SessionRunner:
         if reports is not None:payload['prior_reports']=reports
         return self._create(state,entry,token,'adjudicate_qc' if round_==3 else 'review_candidate',manifest,payload,round_=round_)
 
-    def _accept(self,state,token,path):
-        task_state.record_local_acceptance(state,target_token=token,artifact_name=path.name,name=task_state.promoted_output_name(path.name,token),updated_at=now())
-
     def _comparison(self,state,index,entry,token,plan):
+        target_index=state['target_tokens'].index(token)
         target=state['targets'][token];prior=self._requests(target,'compare_candidates')
-        candidates=[]
-        for h in task_state.current_attempt_cycle(state,state['target_tokens'].index(token)):
-            path=Path(entry['task_dir'])/'generated_images'/h['artifact_name']
-            try:image_qc.validate_decodable_raster(path)
-            except (OSError,ValueError):continue
-            candidates.append({'alias':f'candidate_{h["attempt"]}','path':str(path),'sha256':sha(path)})
+        if prior and prior[-1]['status']!='resolved':return self._action(index,entry,token,prior[-1])
+        verified=pipeline_steps.collect_candidates(state,target_index,
+            lambda history: Path(entry['task_dir'])/'generated_images'/history['artifact_name'])
+        candidates=[candidate.manifest() for candidate in verified]
+        if prior:
+            req=prior[-1]
+            original=read_json(Path(entry['task_dir'])/'requests'/req['request_id']/'input.json')
+            if digest(original)!=req['binding']['input_digest']:raise ValueError('request input manifest digest changed')
+            if {c['alias']:c['sha256'] for c in candidates}!={c['alias']:c['sha256'] for c in original['candidates']}:
+                return self._stopped(index,entry,'candidate_digest_changed',req['request_id'])
         if not candidates:
-            if target['status']=='running':task_state.record_failure(state,target_token=token,error='no decodable candidates within budget',updated_at=now())
-            return self._stopped(index,entry,'no_valid_candidates')
+            pipeline_steps.select_exhausted(state,target_index,verified,updated_at=now())
+            return None
         if not prior:
             manifest=self._manifest(entry,token,plan,candidates=candidates)
             req=self._create(state,entry,token,'compare_candidates',manifest,{'instruction':'Reopen every candidate, target, and references. Provide complete per-candidate reports and rank by garment construction, color/material, details, target preservation, earlier attempt. Best of budget is not an all-threshold pass.','ordered_reference_images':[next(i for i in manifest['sources'] if i['attachment_id']==t) for t in plan.reference_tokens]})
             return self._action(index,entry,token,req)
         req=prior[-1]
         report=session_protocol.validate_comparison(json.dumps(req['result']),request_id=req['request_id'],input_digest=req['binding']['input_digest'],plan_digest=req['binding']['plan_digest'],candidate_digests={c['alias']:c['sha256'] for c in candidates},infographic=plan.classification=='infographic')
-        selected=next(c for c in candidates if c['alias']==report.selected_alias)
-        if target['status']!='running':
-            # Confirmed failed third generation leaves a failed target; acceptance
-            # still needs the existing active-at-budget business checkpoint.
-            target['status']='running';state['current_target']=token
-            target['attempt_history'][-1]['outcome']='running';target['attempt_history'][-1]['finished_at']=None;target['attempt_history'][-1]['error']=None
-        task_state.record_selection_reason(state,state['target_tokens'].index(token),{'strategy':'best_of_budget','selected_alias':report.selected_alias,'model_ranking':list(report.ranking),'local_ranking':list(report.ranking),'input_digest':req['binding']['input_digest'],'review_source':'codex-session'})
-        self._accept(state,token,Path(selected['path']))
+        pipeline_steps.select_exhausted(state,target_index,verified,updated_at=now(),comparison=report,
+            source='codex-session',input_digest=req['binding']['input_digest'])
         return None
 
     def _validate_selection(self,request,entry,caps,inventory=None):
@@ -608,7 +609,8 @@ class SessionRunner:
             if actual_schema!=schema:raise ValueError('resume field scope changed')
             adapter.allowed_record_ids={e['record_id'] for e in index['queue'] if e['terminal'] is None}
             try:
-                contexts=adapter.list_records(scope,schema,retry_failed=index['retry_failed'],qc_mode='automatic',base=base,record_limit=index['record_limit'])
+                # Explicit retry is a startup operation; recovery keeps the same paid cycle.
+                contexts=adapter.list_records(scope,schema,retry_failed=False,qc_mode='automatic',base=base,record_limit=index['record_limit'])
                 replacements={c.record_id:self._entry(c,adapter) for c in contexts}
                 for entry in index['queue']:
                     if entry['terminal'] is None and entry['record_id'] in replacements:entry.update(replacements[entry['record_id']])
