@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Mapping
 
 try:
     from . import infographic_text, vision_qc
+    from .generation_capabilities import GenerationCapabilities
 except ImportError:  # pragma: no cover - direct script-directory import
     import infographic_text
+    from generation_capabilities import GenerationCapabilities
     import vision_qc
 
 
@@ -58,8 +60,21 @@ class TargetPlan:
     infographic_inventory: infographic_text.InfographicInventory | None
     fifth_reference_reason: str | None = None
     garment_instances: tuple[str, ...] = ()
+    planning_source: str | None = None
+    generation_capabilities: GenerationCapabilities | None = None
+    serialization_version: int = field(default=3, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if self.serialization_version not in (2, 3, 4):
+            raise PromptPlanError("unsupported plan serialization version")
+        if (self.planning_source is None) != (self.generation_capabilities is None):
+            raise PromptPlanError("new plan metadata requires source and capabilities together")
+        if self.generation_capabilities is not None:
+            if not isinstance(self.generation_capabilities, GenerationCapabilities):
+                raise PromptPlanError("generation capabilities are invalid")
+            if not isinstance(self.planning_source, str) or not self.planning_source.strip() or len(self.planning_source) > 256:
+                raise PromptPlanError("planning source is invalid")
+            self.generation_capabilities.validate_inputs(len(self.selected_references) + 1)
         classifications = frozenset({
             "front", "front three-quarter", "side", "back three-quarter", "back",
             "detail or flat lay", "infographic",
@@ -68,7 +83,7 @@ class TargetPlan:
             raise PromptPlanError("classification is not supported")
         if (not isinstance(self.selected_references, tuple)
                 or not self.selected_references
-                or len(self.selected_references) > 9
+                or (self.generation_capabilities is None and len(self.selected_references) > 9)
                 or not all(
                     isinstance(reference, SelectedReference)
                     for reference in self.selected_references
@@ -174,7 +189,7 @@ def serialize_plan(plan: TargetPlan) -> str:
     if not isinstance(plan, TargetPlan):
         raise PromptPlanError("target plan is invalid")
     payload = {
-        "schema_version": 3,
+        "schema_version": 4 if plan.generation_capabilities is not None else plan.serialization_version,
         "classification": plan.classification,
         "selected_references": [
             {"token": reference.token, "role": reference.role}
@@ -191,6 +206,11 @@ def serialize_plan(plan: TargetPlan) -> str:
         ),
         "garment_instances": list(plan.garment_instances),
     }
+    if payload["schema_version"] == 2:
+        payload.pop("garment_instances")
+    if plan.generation_capabilities is not None:
+        payload.update(planning_source=plan.planning_source,
+                       generation_capabilities=plan.generation_capabilities.to_dict())
     return json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     )
@@ -203,6 +223,7 @@ def deserialize_plan(value: object) -> TargetPlan:
         "fifth_reference_reason", "garment_facts", "infographic_inventory",
     })
     plan_fields_v3 = plan_fields_v2 | {"garment_instances"}
+    plan_fields_v4 = plan_fields_v3 | {"planning_source", "generation_capabilities"}
     inventory_fields = frozenset({
         "target_token", "visible_text", "panels", "garment_instances",
         "reading_count", "adjudicated", "settled",
@@ -210,8 +231,8 @@ def deserialize_plan(value: object) -> TargetPlan:
     if not isinstance(value, dict):
         raise PromptPlanError("persisted target plan fields are invalid")
     version = value.get("schema_version")
-    if (type(version) is not int or version not in (2, 3)
-            or set(value) != (plan_fields_v2 if version == 2 else plan_fields_v3)):
+    if (type(version) is not int or version not in (2, 3, 4)
+            or set(value) != {2: plan_fields_v2, 3: plan_fields_v3, 4: plan_fields_v4}[version]):
         raise PromptPlanError("persisted target plan fields are invalid")
     references_value = value["selected_references"]
     facts_value = value["garment_facts"]
@@ -289,12 +310,15 @@ def deserialize_plan(value: object) -> TargetPlan:
             infographic_inventory=inventory,
             fifth_reference_reason=value["fifth_reference_reason"],
             garment_instances=instances,
+            planning_source=value.get("planning_source"),
+            generation_capabilities=(GenerationCapabilities.from_dict(value["generation_capabilities"]) if version == 4 else None),
+            serialization_version=version,
         )
     except PromptPlanError:
         raise
     except (KeyError, TypeError, infographic_text.InventoryError) as error:
         raise PromptPlanError("persisted target plan values are invalid") from error
-    if version == 3 and json.loads(serialize_plan(plan)) != value:
+    if json.loads(serialize_plan(plan)) != value:
         raise PromptPlanError("persisted target plan is not canonical")
     return plan
 

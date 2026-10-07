@@ -3,6 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
+import math
+import time
+from contextlib import contextmanager
+
+try:
+    from .generation_capabilities import GenerationCapabilities
+except ImportError:
+    from generation_capabilities import GenerationCapabilities
 import copy
 import hashlib
 import json
@@ -13,7 +22,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 MAX_ATTEMPTS = 3
 MAX_RECORDED_ATTEMPT = 5
 CLASSIFICATIONS = frozenset({
@@ -145,6 +154,7 @@ def new_state(
     target_tokens = _token_list(target_tokens, "target_tokens")
     return {
         "schema_version": SCHEMA_VERSION,
+        "state_revision": 0,
         "record_id": record_id,
         "run_id": run_id,
         "started_at": started_at,
@@ -152,27 +162,7 @@ def new_state(
         "record_error": None,
         "source_tokens": list(source_tokens),
         "target_tokens": list(target_tokens),
-        "targets": {
-            token: {
-                "status": "pending",
-                "classification": None,
-                "reference_tokens": [],
-                "attempts": 0,
-                "output": None,
-                "local_acceptance": None,
-                "prompt_sha256": None,
-                "model": None,
-                "error": None,
-                "stale_output_tokens": [],
-                "updated_at": started_at,
-                "attempt_history": [],
-                "target_plan": None,
-                "qc_reports": [],
-                "selection_reason": None,
-                "selection_reason_history": [],
-            }
-            for token in target_tokens
-        },
+        "targets": {token: _target_template(started_at) for token in target_tokens},
     }
 
 
@@ -183,7 +173,7 @@ def _target_template(updated_at: str) -> dict[str, Any]:
             "error": None, "stale_output_tokens": [],
             "updated_at": updated_at, "attempt_history": [],
             "target_plan": None, "qc_reports": [], "selection_reason": None,
-            "selection_reason_history": []}
+            "selection_reason_history": [], "session": _session_template()}
 
 
 def _token_list(value: Any, name: str, *, allow_empty: bool = False) -> list[str]:
@@ -401,6 +391,7 @@ def new_record_error_state(
     targets = _token_list(target_tokens, "target_tokens", allow_empty=True)
     state = {
         "schema_version": SCHEMA_VERSION,
+        "state_revision": 0,
         "record_id": record_id,
         "run_id": run_id,
         "started_at": started_at,
@@ -479,6 +470,8 @@ def _accepted_history_entry(target: dict[str, Any]) -> dict[str, Any]:
 def _validate_state(state: Any) -> dict[str, Any]:
     if not isinstance(state, dict):
         raise TaskStateError("state must be a JSON object")
+    if type(state.get("state_revision")) is not int or state["state_revision"] < 0:
+        raise TaskStateError("state revision is invalid")
     if state.get("schema_version") != SCHEMA_VERSION:
         raise TaskStateError(f"unsupported schema version: {state.get('schema_version')!r}")
     for key in ("record_id", "run_id", "started_at", "current_target", "record_error",
@@ -516,7 +509,7 @@ def _validate_state(state: Any) -> dict[str, Any]:
         required = ("status", "classification", "reference_tokens", "attempts", "output",
                     "local_acceptance", "prompt_sha256", "model", "error", "stale_output_tokens",
                     "updated_at", "attempt_history", "target_plan", "qc_reports",
-                    "selection_reason", "selection_reason_history")
+                    "selection_reason", "selection_reason_history", "session")
         if any(key not in target for key in required):
             raise TaskStateError(f"target entry is incomplete: {token}")
         if (not isinstance(target["status"], str)
@@ -535,6 +528,7 @@ def _validate_state(state: Any) -> dict[str, Any]:
                 or not isinstance(target["qc_reports"], list)
                 or not isinstance(target["selection_reason_history"], list)):
             raise TaskStateError(f"target entry has invalid fields: {token}")
+        _validate_session(target["session"])
         if target["target_plan"] is not None:
             _json_object(target["target_plan"], "target_plan")
         if target["selection_reason"] is not None:
@@ -607,7 +601,8 @@ def _validate_state(state: Any) -> dict[str, Any]:
                     or not isinstance(entry.get("prompt"), str) or not entry["prompt"]
                     or entry.get("prompt_sha256")
                     != hashlib.sha256(entry["prompt"].encode()).hexdigest()
-                    or not isinstance(entry.get("model"), str) or not entry["model"]
+                    or (entry.get("model") is None and (not isinstance(entry.get("backend_id"), str) or not entry["backend_id"] or not isinstance(entry.get("capabilities"), dict)))
+                    or (entry.get("model") is not None and (not isinstance(entry["model"], str) or not entry["model"]))
                     or not isinstance(entry.get("started_at"), str)
                     or not entry["started_at"]
                     or not isinstance(entry.get("run_id"), str) or not entry["run_id"]
@@ -615,6 +610,13 @@ def _validate_state(state: Any) -> dict[str, Any]:
                         "running", "interrupted", "accepted-local", "success", "failed",
                     }):
                 raise TaskStateError(f"target has invalid attempt history: {token}")
+            if entry.get("capabilities") is not None:
+                try:
+                    caps = GenerationCapabilities.from_dict(entry["capabilities"])
+                except ValueError as error:
+                    raise TaskStateError(str(error)) from error
+                if caps.backend_id != entry.get("backend_id") or caps.model != entry.get("model"):
+                    raise TaskStateError("attempt backend/model conflicts with capability snapshot")
             if entry["outcome"] == "running":
                 if entry.get("finished_at") is not None:
                     raise TaskStateError(f"running attempt is already finished: {token}")
@@ -795,12 +797,27 @@ def _migrate_v3_state(value: Any) -> Any:
     if not isinstance(value, dict) or value.get("schema_version") != 3:
         return value
     state = copy.deepcopy(value)
-    state["schema_version"] = SCHEMA_VERSION
+    state["schema_version"] = 4
     targets = state.get("targets")
     if isinstance(targets, dict):
         for target in targets.values():
             if isinstance(target, dict):
                 target.setdefault("selection_reason_history", [])
+    return state
+
+
+def _migrate_v4_state(value: Any) -> Any:
+    """Add one canonical session journal; historical plan/report bytes stay unchanged."""
+    if not isinstance(value, dict) or value.get("schema_version") != 4:
+        return value
+    state = copy.deepcopy(value)
+    state["schema_version"] = 5
+    state.setdefault("state_revision", 0)
+    if isinstance(state.get("targets"), dict):
+        for target in state["targets"].values():
+            if isinstance(target, dict):
+                session = target.setdefault("session", _session_template())
+                session["qc_sources"] = [report.get("source", "legacy_unknown") for report in target.get("qc_reports", [])]
     return state
 
 
@@ -819,7 +836,7 @@ def load_state(path: str | Path) -> dict[str, Any]:
     try:
         with Path(path).open(encoding="utf-8") as handle:
             state = _validate_state(
-                _migrate_v3_state(_migrate_v2_state(_migrate_v1_state(json.load(handle)))),
+                _migrate_v4_state(_migrate_v3_state(_migrate_v2_state(_migrate_v1_state(json.load(handle))))),
             )
         state = _normalize_legacy_budget(state)
         return _validate_state(state)
@@ -928,6 +945,7 @@ def reconcile(state: dict[str, Any], *, source_tokens: Iterable[str],
             replacement["stale_output_tokens"] = stale_tokens
             replacement["target_plan"] = copy.deepcopy(target["target_plan"])
             replacement["qc_reports"] = copy.deepcopy(target["qc_reports"])
+            replacement["session"] = _next_session_cycle(target["session"])
             replacement["selection_reason_history"] = copy.deepcopy(
                 target["selection_reason_history"],
             )
@@ -1000,7 +1018,8 @@ def reconcile(state: dict[str, Any], *, source_tokens: Iterable[str],
         elif target["status"] == "running":
             active = target["attempt_history"][-1]
             identity = (active["run_id"], active["artifact_name"])
-            if (identity in available_artifacts
+            if (target["session"]["capabilities"] is not None
+                    or identity in available_artifacts
                     or target["attempts"] >= MAX_ATTEMPTS):
                 preserved_current = token
             else:
@@ -1101,6 +1120,7 @@ def reconcile_error(
             replacement["stale_output_tokens"] = stale_output_tokens
             replacement["target_plan"] = copy.deepcopy(target["target_plan"])
             replacement["qc_reports"] = copy.deepcopy(target["qc_reports"])
+            replacement["session"] = _next_session_cycle(target["session"])
             replacement["selection_reason_history"] = copy.deepcopy(
                 target["selection_reason_history"],
             )
@@ -1124,6 +1144,8 @@ def prepare_retry(state: dict[str, Any], *, updated_at: str) -> dict[str, Any]:
     if (state["record_error"] is not None
             or not state["source_tokens"] or not state["target_tokens"]):
         raise TaskStateError("reconcile valid current attachments before retry")
+    if any(target["session"]["external_request"] is not None for target in state["targets"].values()):
+        raise TaskStateError("cannot retry while an external request is unresolved")
     candidate = copy.deepcopy(state)
     for token in candidate["target_tokens"]:
         target = candidate["targets"][token]
@@ -1137,6 +1159,7 @@ def prepare_retry(state: dict[str, Any], *, updated_at: str) -> dict[str, Any]:
         replacement["stale_output_tokens"] = stale_output_tokens
         replacement["target_plan"] = copy.deepcopy(target["target_plan"])
         replacement["qc_reports"] = copy.deepcopy(target["qc_reports"])
+        replacement["session"] = _next_session_cycle(target["session"])
         replacement["selection_reason_history"] = copy.deepcopy(
             target["selection_reason_history"],
         )
@@ -1154,8 +1177,9 @@ def prepare_retry(state: dict[str, Any], *, updated_at: str) -> dict[str, Any]:
 
 
 def begin_attempt(state: dict[str, Any], *, target_token: str, classification: str,
-                  reference_tokens: Iterable[str], prompt: str, model: str,
-                  updated_at: str) -> dict[str, Any]:
+                  reference_tokens: Iterable[str], prompt: str, model: str | None,
+                  updated_at: str, backend_id: str | None = None,
+                  capabilities: GenerationCapabilities | None = None) -> dict[str, Any]:
     """Start an attempt, recording only the prompt digest in persistent state."""
     _validate_state(state)
     target = _require_target(state, target_token)
@@ -1177,7 +1201,16 @@ def begin_attempt(state: dict[str, Any], *, target_token: str, classification: s
             "reference_tokens must preserve current attempt cycle order",
         )
     prompt = _nonempty_string(prompt, "prompt")
-    model = _nonempty_string(model, "model")
+    if model is None:
+        backend_id = _nonempty_string(backend_id, "backend_id")
+        if not isinstance(capabilities, GenerationCapabilities) or capabilities.backend_id != backend_id or capabilities.model is not None:
+            raise TaskStateError("nullable model requires matching verified backend capabilities")
+    else:
+        model = _nonempty_string(model, "model")
+    if capabilities is not None:
+        if not isinstance(capabilities, GenerationCapabilities) or capabilities.backend_id != backend_id or capabilities.model != model:
+            raise TaskStateError("attempt backend/model differs from verified capabilities")
+        capabilities.validate_inputs(len(references) + 1)
     updated_at = _nonempty_string(updated_at, "updated_at")
     prompt_sha256 = hashlib.sha256(prompt.encode()).hexdigest()
     artifact_ordinal = len(target["attempt_history"]) + 1
@@ -1210,6 +1243,9 @@ def begin_attempt(state: dict[str, Any], *, target_token: str, classification: s
         "error": None,
         "output": None,
     })
+    if backend_id is not None:
+        target["attempt_history"][-1]["backend_id"] = backend_id
+        target["attempt_history"][-1]["capabilities"] = None if capabilities is None else capabilities.to_dict()
     state["current_target"] = target_token
     return state
 
@@ -1468,7 +1504,9 @@ def record_qc_report(state: dict, target_index: int, report: dict) -> None:
     _validate_state(state)
     report_value = _qc_report(report)
     candidate = copy.deepcopy(state)
-    _target_at_index(candidate, target_index)["qc_reports"].append(report_value)
+    target = _target_at_index(candidate, target_index)
+    target["qc_reports"].append(report_value)
+    target["session"]["qc_sources"].append(report_value.get("source", "legacy_unknown"))
     _validate_state(candidate)
     state.clear()
     state.update(candidate)
@@ -1753,6 +1791,425 @@ def main(argv: list[str] | None = None) -> int:
     except (TaskStateError, OSError, UnicodeError, TypeError, KeyError) as error:
         print(f"task-state error: {error}", file=os.sys.stderr)
         return 1
+
+
+
+def _session_template() -> dict:
+    return {
+        'cycle': 1, 'capabilities': None, 'external_request': None, 'requests': [],
+        'planning_source': None, 'inventory_source': None, 'qc_sources': [],
+        'inventory_readings': [], 'comparison_checkpoint': None,
+        'metrics': {'generation_requests': 0, 'generation_successes': 0,
+                    'generation_failures': 0, 'generation_unknown': 0,
+                    'analysis_requests': 0, 'inventory_requests': 0,
+                    'review_requests': 0, 'comparison_requests': 0,
+                    'structural_corrections': 0, 'ark_calls': 0,
+                    'model_calls': 'unavailable', 'tokens': 'unavailable', 'cost': 'unavailable'},
+    }
+
+
+_EXTERNAL_KINDS = frozenset({'select_references', 'read_inventory', 'adjudicate_inventory',
+                            'generate_candidate', 'review_candidate', 'adjudicate_qc', 'compare_candidates'})
+_EXTERNAL_STATUSES = frozenset({'requested', 'dispatched', 'correction_required', 'waiting', 'unknown', 'resolved', 'stale'})
+_BINDING_FIELDS = frozenset({'target_token', 'source_tokens', 'input_digest', 'plan_digest', 'target_sha256'})
+
+
+def _bounded_json(value: Any, label: str) -> dict:
+    result = _json_object(value, label)
+    if len(json.dumps(result, ensure_ascii=False).encode('utf-8')) > 262144:
+        raise TaskStateError(f'{label} exceeds bounded JSON size')
+    return result
+
+
+def _json_digest(value: dict) -> str:
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                    separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def _binding(value: Any) -> dict:
+    value = _bounded_json(value, 'request binding')
+    if not _BINDING_FIELDS <= set(value) or set(value) - _BINDING_FIELDS - {'candidate_sha256', 'review_round'}:
+        raise TaskStateError('request binding fields are invalid')
+    _nonempty_string(value['target_token'], 'target_token')
+    _token_list(value['source_tokens'], 'source identity')
+    if len(set(value['source_tokens'])) != len(value['source_tokens']):
+        raise TaskStateError('source identity contains duplicates')
+    for name in ('input_digest', 'target_sha256', 'candidate_sha256'):
+        if name in value and (not isinstance(value[name], str) or re.fullmatch(r'[0-9a-f]{64}', value[name]) is None):
+            raise TaskStateError(f'{name} must be SHA-256')
+    if value['plan_digest'] is not None and (not isinstance(value['plan_digest'], str) or re.fullmatch(r'[0-9a-f]{64}', value['plan_digest']) is None):
+        raise TaskStateError('plan_digest must be SHA-256 or null before planning')
+    if 'review_round' in value and (type(value['review_round']) is not int or value['review_round'] not in (1, 2, 3)):
+        raise TaskStateError('review_round exceeds bounded rounds')
+    return value
+
+
+def _validate_session(session: Any) -> None:
+    if not isinstance(session, dict) or set(session) != set(_session_template()):
+        raise TaskStateError('target session checkpoint fields are invalid')
+    if type(session['cycle']) is not int or session['cycle'] < 1:
+        raise TaskStateError('session cycle is invalid')
+    if session['capabilities'] is not None:
+        try:
+            GenerationCapabilities.from_dict(session['capabilities'])
+        except ValueError as error:
+            raise TaskStateError(str(error)) from error
+    requests = session['requests']
+    if not isinstance(requests, list) or len(requests) > 4096:
+        raise TaskStateError('session journal is invalid')
+    ids = set()
+    active = []
+    for request in requests:
+        if not isinstance(request, dict) or set(request) != {
+                'request_id', 'kind', 'cycle', 'binding', 'payload', 'payload_digest',
+                'capabilities', 'status', 'result', 'result_digest', 'corrections',
+                'correction_errors', 'created_at', 'dispatched_at', 'resolved_at', 'unknown_at', 'result_import'}:
+            raise TaskStateError('session request fields are invalid')
+        identity = _nonempty_string(request['request_id'], 'request_id')
+        if len(identity) > 256 or identity in ids:
+            raise TaskStateError('session request ID is duplicate or unbounded')
+        ids.add(identity)
+        if (request['kind'] not in _EXTERNAL_KINDS or request['status'] not in _EXTERNAL_STATUSES
+                or type(request['cycle']) is not int or not 1 <= request['cycle'] <= session['cycle']):
+            raise TaskStateError('session request kind, cycle, or status is invalid')
+        _binding(request['binding'])
+        payload = _bounded_json(request['payload'], 'request payload')
+        if request['payload_digest'] != _json_digest(payload):
+            raise TaskStateError('session request payload digest changed')
+        if request['capabilities'] is not None:
+            try:
+                GenerationCapabilities.from_dict(request['capabilities'])
+            except ValueError as error:
+                raise TaskStateError(str(error)) from error
+        if (type(request['corrections']) is not int or not 0 <= request['corrections'] <= 2
+                or not isinstance(request['correction_errors'], list)
+                or len(request['correction_errors']) > 3
+                or request['corrections'] != min(len(request['correction_errors']), 2)
+                or not all(isinstance(error, str) and error for error in request['correction_errors'])):
+            raise TaskStateError('session correction budget is invalid')
+        _nonempty_string(request['created_at'], 'request created_at')
+        for name in ('dispatched_at', 'resolved_at', 'unknown_at'):
+            if request[name] is not None:
+                _nonempty_string(request[name], name)
+        if request['unknown_at'] is not None and request['kind'] != 'generate_candidate':
+            raise TaskStateError('only generation may have an unknown outcome')
+        if request['result'] is not None:
+            if request['result_import'] != {'imported_at': request['resolved_at'], 'from_unknown': request['unknown_at'] is not None}:
+                raise TaskStateError('result import provenance is invalid')
+        elif request['result_import'] is not None:
+            raise TaskStateError('unresolved action cannot have result import provenance')
+        if request['status'] == 'requested' and request['dispatched_at'] is not None:
+            raise TaskStateError('requested action is already dispatched')
+        if request['status'] not in ('requested', 'stale') and request['dispatched_at'] is None:
+            raise TaskStateError('active action has no dispatch checkpoint')
+        if request['result'] is not None:
+            if request['result_digest'] != _json_digest(_bounded_json(request['result'], 'request result')):
+                raise TaskStateError('session result digest changed')
+            if request['status'] != 'resolved' or request['resolved_at'] is None:
+                raise TaskStateError('session result is not resolved')
+        elif request['status'] == 'resolved' or request['result_digest'] is not None or request['resolved_at'] is not None:
+            raise TaskStateError('resolved action has no immutable result')
+        if request['status'] not in ('resolved', 'stale'):
+            active.append(identity)
+    if active != ([] if session['external_request'] is None else [session['external_request']]):
+        raise TaskStateError('session active request pointer conflicts with journal')
+    if (not isinstance(session['inventory_readings'], list)
+            or not isinstance(session['qc_sources'], list)
+            or not all(isinstance(source, str) and source for source in session['qc_sources'])):
+        raise TaskStateError('session evidence history is invalid')
+    for item in session['inventory_readings']:
+        _bounded_json(item, 'inventory history')
+    if session['comparison_checkpoint'] is not None:
+        _bounded_json(session['comparison_checkpoint'], 'comparison checkpoint')
+    for name in ('planning_source', 'inventory_source'):
+        if session[name] is not None:
+            _nonempty_string(session[name], name)
+    metrics = session['metrics']
+    if not isinstance(metrics, dict) or set(metrics) != set(_session_template()['metrics']):
+        raise TaskStateError('session metrics fields are invalid')
+    for key, value in metrics.items():
+        if key in ('model_calls', 'tokens', 'cost'):
+            if value != 'unavailable':
+                raise TaskStateError('session actual usage is unavailable')
+        elif type(value) is not int or value < 0:
+            raise TaskStateError('session metric count is invalid')
+    dispatched = [request for request in requests if request['dispatched_at'] is not None]
+    expected_counts = {
+        'generation_requests': sum(request['kind'] == 'generate_candidate' for request in dispatched),
+        'generation_successes': sum(request['kind'] == 'generate_candidate' and request['result'] is not None and request['result'].get('outcome') == 'success' for request in requests),
+        'generation_failures': sum(request['kind'] == 'generate_candidate' and request['result'] is not None and request['result'].get('outcome') == 'failed' for request in requests),
+        'generation_unknown': sum(request['unknown_at'] is not None for request in requests),
+        'analysis_requests': sum(request['kind'] == 'select_references' for request in dispatched),
+        'inventory_requests': sum(request['kind'] in ('read_inventory', 'adjudicate_inventory') for request in dispatched),
+        'review_requests': sum(request['kind'] in ('review_candidate', 'adjudicate_qc') for request in dispatched),
+        'comparison_requests': sum(request['kind'] == 'compare_candidates' for request in dispatched),
+        'structural_corrections': sum(request['corrections'] for request in requests),
+    }
+    if any(metrics[key] != count for key, count in expected_counts.items()):
+        raise TaskStateError('session metric counts conflict with durable request journal')
+    if metrics['ark_calls'] != 0:
+        raise TaskStateError('session path cannot contain Ark calls')
+
+
+def _check_current_binding(state: dict, target_token: str, binding: dict) -> None:
+    if (target_token not in state['target_tokens'] or binding['target_token'] != target_token
+            or _source_identity(binding['source_tokens']) != _source_identity(state['source_tokens'])):
+        raise TaskStateError('stale request target or source identity')
+    plan = state['targets'][target_token]['target_plan']
+    if plan is not None and binding['plan_digest'] is not None and binding['plan_digest'] != _json_digest(plan):
+        raise TaskStateError('stale request plan digest')
+
+
+def _request(state: dict, target_token: str, request_id: str) -> tuple[dict, dict]:
+    target = _require_target(state, target_token)
+    for request in target['session']['requests']:
+        if request['request_id'] == request_id:
+            _check_current_binding(state, target_token, request['binding'])
+            return target, request
+    raise TaskStateError('unknown external request ID')
+
+
+def _commit_transition(state: dict, candidate: dict) -> None:
+    _validate_state(candidate)
+    state.clear()
+    state.update(candidate)
+
+
+def create_external_request(state: dict, *, target_token: str, request_id: str, kind: str,
+                            binding: dict, payload: dict, updated_at: str,
+                            capabilities: GenerationCapabilities | None = None) -> dict:
+    """Checkpoint one external action. Creating/replaying never spends generation budget."""
+    _validate_state(state)
+    binding = _binding(binding)
+    _check_current_binding(state, target_token, binding)
+    request_id = _nonempty_string(request_id, 'request_id')
+    if len(request_id) > 256 or kind not in _EXTERNAL_KINDS:
+        raise TaskStateError('external request identity or kind is invalid')
+    payload = _bounded_json(payload, 'request payload')
+    updated_at = _nonempty_string(updated_at, 'updated_at')
+    if capabilities is not None and not isinstance(capabilities, GenerationCapabilities):
+        raise TaskStateError('capabilities must be a verified typed snapshot')
+    caps = None if capabilities is None else capabilities.to_dict()
+    target = _require_target(state, target_token)
+    session = target['session']
+    for request in session['requests']:
+        if request['request_id'] == request_id:
+            if (request['kind'] != kind or request['binding'] != binding
+                    or request['payload'] != payload or request['capabilities'] != caps
+                    or request['cycle'] != session['cycle']):
+                raise TaskStateError('external request identity is already bound to different inputs')
+            return copy.deepcopy(request)
+    if session['external_request'] is not None:
+        raise TaskStateError('another external action is waiting for a result')
+    current = [request for request in session['requests'] if request['cycle'] == session['cycle']]
+    if kind == 'generate_candidate':
+        if target['status'] != 'pending' or target['attempts'] >= MAX_ATTEMPTS:
+            raise TaskStateError('target has exhausted attempts or is not pending')
+        if caps is None:
+            raise TaskStateError('generation requires verified backend capabilities')
+        if set(payload) != {'classification', 'reference_tokens', 'prompt'}:
+            raise TaskStateError('generation payload fields are invalid')
+        references = _token_list(payload['reference_tokens'], 'reference_tokens')
+        if len(set(references)) != len(references) or not set(references) <= set(state['source_tokens']):
+            raise TaskStateError('generation references changed source identity')
+        try:
+            capabilities.validate_inputs(len(references) + 1)
+        except ValueError as error:
+            raise TaskStateError(str(error)) from error
+        if payload['classification'] not in CLASSIFICATIONS:
+            raise TaskStateError('generation classification is invalid')
+        _nonempty_string(payload['prompt'], 'generation prompt')
+        if session['capabilities'] is not None and session['capabilities'] != caps:
+            raise TaskStateError('generation backend capabilities are fixed for this cycle')
+    if kind in ('review_candidate', 'adjudicate_qc'):
+        if 'candidate_sha256' not in binding or 'review_round' not in binding:
+            raise TaskStateError('review requires candidate identity and round')
+        prior = [request for request in current if request['kind'] in ('review_candidate', 'adjudicate_qc')
+                 and request['binding'].get('candidate_sha256') == binding['candidate_sha256']]
+        number = len(prior) + 1
+        if number > 3 or binding['review_round'] != number or (kind == 'adjudicate_qc') != (number == 3):
+            raise TaskStateError('review/adjudication exceeds bounded candidate rounds')
+    if kind in ('read_inventory', 'adjudicate_inventory'):
+        prior = [request for request in current if request['kind'] in ('read_inventory', 'adjudicate_inventory')]
+        number = len(prior) + 1
+        if number > 3 or type(payload.get('reading_round')) is not int or payload['reading_round'] != number or (kind == 'adjudicate_inventory') != (number == 3):
+            raise TaskStateError('inventory exceeds two reads and one adjudication')
+    if kind == 'compare_candidates' and any(request['kind'] == kind for request in current):
+        raise TaskStateError('comparison checkpoint already exists for this cycle')
+    candidate = copy.deepcopy(state)
+    session = candidate['targets'][target_token]['session']
+    request = {'request_id': request_id, 'kind': kind, 'cycle': session['cycle'],
+               'binding': binding, 'payload': payload, 'payload_digest': _json_digest(payload),
+               'capabilities': caps, 'status': 'requested', 'result': None, 'result_digest': None,
+               'corrections': 0, 'correction_errors': [], 'created_at': updated_at,
+               'dispatched_at': None, 'resolved_at': None, 'unknown_at': None, 'result_import': None}
+    session['requests'].append(request)
+    session['external_request'] = request_id
+    _commit_transition(state, candidate)
+    return copy.deepcopy(request)
+
+
+def dispatch_external_request(state: dict, *, target_token: str, request_id: str, updated_at: str) -> dict:
+    """Atomically claim dispatch; invoke the tool only when should_invoke is true."""
+    _validate_state(state)
+    target, request = _request(state, target_token, request_id)
+    if request['status'] != 'requested':
+        return {'request': copy.deepcopy(request), 'should_invoke': False}
+    candidate = copy.deepcopy(state)
+    target, request = _request(candidate, target_token, request_id)
+    updated_at = _nonempty_string(updated_at, 'updated_at')
+    session = target['session']
+    if request['kind'] == 'generate_candidate':
+        caps = GenerationCapabilities.from_dict(request['capabilities'])
+        begin_attempt(candidate, target_token=target_token, **request['payload'], model=caps.model,
+                      backend_id=caps.backend_id, capabilities=caps, updated_at=updated_at)
+        session['capabilities'] = caps.to_dict()
+        metric = 'generation_requests'
+    elif request['kind'] in ('read_inventory', 'adjudicate_inventory'):
+        metric = 'inventory_requests'
+    elif request['kind'] in ('review_candidate', 'adjudicate_qc'):
+        metric = 'review_requests'
+    elif request['kind'] == 'compare_candidates':
+        metric = 'comparison_requests'
+    else:
+        metric = 'analysis_requests'
+    session['metrics'][metric] += 1
+    request['status'] = 'dispatched'
+    request['dispatched_at'] = updated_at
+    _commit_transition(state, candidate)
+    return {'request': copy.deepcopy(request), 'should_invoke': True}
+
+
+def submit_external_result(state: dict, *, target_token: str, request_id: str,
+                           binding: dict, result: dict, updated_at: str) -> dict:
+    """Import an already protocol-validated result, preserving immutable history."""
+    _validate_state(state)
+    binding = _binding(binding)
+    target, request = _request(state, target_token, request_id)
+    if request['binding'] != binding:
+        raise TaskStateError('stale or conflicting external result binding')
+    result = _bounded_json(result, 'external result')
+    if request['status'] == 'resolved':
+        if result != request['result']:
+            raise TaskStateError('accepted external result cannot be replaced')
+        return copy.deepcopy(request)
+    if request['status'] in ('requested', 'stale'):
+        raise TaskStateError('external result requires an active dispatched request')
+    if request['cycle'] != target['session']['cycle']:
+        raise TaskStateError('stale result generation cycle')
+    updated_at = _nonempty_string(updated_at, 'updated_at')
+    candidate = copy.deepcopy(state)
+    target, request = _request(candidate, target_token, request_id)
+    session = target['session']
+    if request['kind'] == 'generate_candidate':
+        if result.get('outcome') not in ('success', 'failed'):
+            raise TaskStateError('generation result must be confirmed success or failed')
+        if result['outcome'] == 'failed':
+            record_failure(candidate, target_token=target_token, error=_nonempty_string(result.get('error'), 'generation error'), updated_at=updated_at)
+            session['metrics']['generation_failures'] += 1
+        else:
+            artifact = result.get('artifact')
+            if (not isinstance(artifact, dict) or set(artifact) != {'path', 'sha256'}
+                    or not isinstance(artifact['sha256'], str) or re.fullmatch(r'[0-9a-f]{64}', artifact['sha256']) is None):
+                raise TaskStateError('generation success requires an imported artifact identity')
+            _nonempty_string(artifact['path'], 'artifact path')
+            session['metrics']['generation_successes'] += 1
+    elif request['kind'] in ('read_inventory', 'adjudicate_inventory'):
+        session['inventory_readings'].append({'request_id': request_id, 'result': copy.deepcopy(result), 'source': 'session'})
+        session['inventory_source'] = 'session'
+    elif request['kind'] == 'select_references':
+        session['planning_source'] = 'session'
+    elif request['kind'] == 'compare_candidates':
+        session['comparison_checkpoint'] = {'request_id': request_id, 'binding': binding, 'result': copy.deepcopy(result), 'source': 'session'}
+    request.update(status='resolved', result=result, result_digest=_json_digest(result), resolved_at=updated_at,
+                   result_import={'imported_at': updated_at, 'from_unknown': request['unknown_at'] is not None})
+    session['external_request'] = None
+    _commit_transition(state, candidate)
+    return copy.deepcopy(request)
+
+
+def record_external_error(state: dict, *, target_token: str, request_id: str, error: str, updated_at: str) -> dict:
+    """Allow at most two structural corrections; then retain a waiting checkpoint."""
+    _validate_state(state)
+    _, request = _request(state, target_token, request_id)
+    if request['status'] in ('requested', 'resolved', 'stale', 'unknown') or len(request['correction_errors']) >= 3:
+        raise TaskStateError('external request cannot receive another structural correction')
+    _nonempty_string(updated_at, 'updated_at')
+    concise_error = _sanitize_error(error)
+    candidate = copy.deepcopy(state)
+    target, request = _request(candidate, target_token, request_id)
+    request['correction_errors'].append(concise_error)
+    previous = request['corrections']
+    request['corrections'] = min(len(request['correction_errors']), 2)
+    target['session']['metrics']['structural_corrections'] += request['corrections'] - previous
+    request['status'] = 'correction_required' if len(request['correction_errors']) <= 2 else 'waiting'
+    _commit_transition(state, candidate)
+    return copy.deepcopy(request)
+
+
+def mark_external_unknown(state: dict, *, target_token: str, request_id: str, updated_at: str) -> dict:
+    """Conservatively block automatic retry when a dispatched generation outcome is unknown."""
+    _validate_state(state)
+    _, request = _request(state, target_token, request_id)
+    if request['kind'] != 'generate_candidate' or request['status'] not in ('dispatched', 'unknown'):
+        raise TaskStateError('only dispatched generation can have an unknown result')
+    if request['status'] == 'unknown':
+        return copy.deepcopy(request)
+    _nonempty_string(updated_at, 'updated_at')
+    candidate = copy.deepcopy(state)
+    target, request = _request(candidate, target_token, request_id)
+    request['status'] = 'unknown'
+    request['unknown_at'] = updated_at
+    target['session']['metrics']['generation_unknown'] += 1
+    _commit_transition(state, candidate)
+    return copy.deepcopy(request)
+
+
+def _next_session_cycle(session: dict) -> dict:
+    result = copy.deepcopy(session)
+    for request in result['requests']:
+        if request['status'] not in ('resolved', 'stale'):
+            request['status'] = 'stale'
+    result['cycle'] += 1
+    result['capabilities'] = None
+    result['external_request'] = None
+    result['comparison_checkpoint'] = None
+    return result
+
+
+@contextmanager
+def state_transaction(path: str | Path, *, timeout_seconds: float = 5.0):
+    """Lock, load, mutate, validate and atomically save one canonical record.
+
+    Never keep this context open during image/vision/Feishu calls. Durable dispatch
+    must be saved before invoking a host tool. The lock is a stable sibling inode;
+    kernel advisory ownership is released at exit/crash, including across rename.
+    """
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not math.isfinite(timeout_seconds) or timeout_seconds < 0:
+        raise TaskStateError('transaction timeout must be finite and nonnegative')
+    canonical = Path(path).resolve()
+    canonical.parent.mkdir(parents=True, exist_ok=True)
+    lock = canonical.with_name(canonical.name + '.transaction.lock')
+    descriptor = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TaskStateError('canonical record transaction lock is busy')
+                time.sleep(min(.05, max(0, deadline - time.monotonic())))
+        state = load_state(canonical)
+        original = copy.deepcopy(state)
+        yield state
+        if state != original:
+            state['state_revision'] = original['state_revision'] + 1
+            save_state(canonical, state)
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
 
 
 if __name__ == "__main__":

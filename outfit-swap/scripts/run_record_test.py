@@ -537,7 +537,7 @@ class RunRecordTest(unittest.TestCase):
         self.assertIsNone(state["record_error"])
         self.assertEqual(len(self.generator.calls), 3)
 
-    def test_persisted_v2_plan_is_canonicalized_before_candidate_recovery(self) -> None:
+    def test_persisted_v2_plan_identity_is_preserved_before_candidate_recovery(self) -> None:
         context = self.initialize()
         state = task_state.load_state(self.state_file)
         current = json.loads(prompt_builder.serialize_plan(plan()))
@@ -556,8 +556,8 @@ class RunRecordTest(unittest.TestCase):
         result = run_record(context, self.services())
         persisted = task_state.load_state(self.state_file)["targets"]["box_target_1"]["target_plan"]
         self.assertEqual(result.status, "success")
-        self.assertEqual(persisted["schema_version"], 3)
-        self.assertEqual(persisted["garment_instances"], ["primary clothing"])
+        self.assertEqual(persisted, current)
+        self.assertEqual(prompt_builder.deserialize_plan(persisted).garment_instances, ("primary clothing",))
 
     def test_invalid_artifact_spends_attempt_while_transport_retries_stay_inside_next_attempt(self) -> None:
         context = self.initialize()

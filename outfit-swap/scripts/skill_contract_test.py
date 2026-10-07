@@ -40,6 +40,13 @@ RUNTIME_SCRIPTS = (
     "scripts/task_state.py",
     "scripts/vision_qc.py",
 )
+# Pure foundations are imported by runtime entry points; their session entry
+# documentation is added with the driver. Include all of them in safety scans.
+INTERNAL_RUNTIME_SCRIPTS = (
+    "scripts/generation_capabilities.py", "scripts/garment_facts.py",
+    "scripts/session_protocol.py",
+)
+RUNTIME_SCRIPTS += INTERNAL_RUNTIME_SCRIPTS
 FFMPEG_MISSING = not shutil.which("ffmpeg") or not shutil.which("ffprobe")
 LARK_CLI_MISSING = not shutil.which("lark-cli")
 ARK_HTTP_MODULE = "scripts/ark_vision_qc.py"
@@ -482,7 +489,7 @@ class SkillContractTest(unittest.TestCase):
     def test_skill_links_every_runtime_reference_and_script(self) -> None:
         for path in REFERENCE_FILES:
             self.assertIn(f"references/{path.name}", self.skill)
-        for script in RUNTIME_SCRIPTS:
+        for script in set(RUNTIME_SCRIPTS) - set(INTERNAL_RUNTIME_SCRIPTS):
             self.assertIn(script, self.skill)
 
     def test_no_persistent_run_lock_and_independent_invocations_unsupported(self) -> None:

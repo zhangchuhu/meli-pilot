@@ -583,14 +583,14 @@ class TaskStateTest(unittest.TestCase):
             target_tokens=["box_t1", "box_t2"],
             started_at="2026-08-15T10:00:00+08:00",
         )
-        self.assertEqual(state["schema_version"], 4)
+        self.assertEqual(state["schema_version"], 5)
         self.assertEqual(state["target_tokens"], ["box_t1", "box_t2"])
         self.assertEqual(state["targets"]["box_t1"]["status"], "pending")
 
     def test_new_state_initializes_schema_v3_qc_checkpoints(self) -> None:
         state = self.make_state()
 
-        self.assertEqual(state["targets"]["box_t1"], {
+        self.assertEqual({key: value for key, value in state["targets"]["box_t1"].items() if key != "session"}, {
             "status": "pending",
             "classification": None,
             "reference_tokens": [],
@@ -631,7 +631,7 @@ class TaskStateTest(unittest.TestCase):
             reloaded = task_state.load_state(path)
 
         migrated_target = migrated["targets"]["box_t1"]
-        self.assertEqual(migrated["schema_version"], 4)
+        self.assertEqual(migrated["schema_version"], 5)
         self.assertEqual(migrated_target["attempt_history"], history)
         self.assertIsNone(migrated_target["target_plan"])
         self.assertEqual(migrated_target["qc_reports"], [])
@@ -2195,7 +2195,7 @@ class TaskStateTest(unittest.TestCase):
             path = Path(directory) / "legacy.json"
             path.write_text(json.dumps(legacy), encoding="utf-8")
             migrated = task_state.load_state(path)
-        self.assertEqual(migrated["schema_version"], 4)
+        self.assertEqual(migrated["schema_version"], 5)
         self.assertEqual(migrated["targets"]["box_t1"]["status"], "success")
         self.assertEqual(migrated["targets"]["box_t1"]["output"]["file_token"], "box_out")
         self.assertEqual(migrated["targets"]["box_t1"]["attempt_history"], [])
