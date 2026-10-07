@@ -2264,3 +2264,160 @@ def assert_table_session_owner(state_root: str | Path, base_token: str, table_id
         assert_session_owner(state, run_id)
         if reject_legacy and state['current_target'] is not None and state['run_id'] != run_id:
             raise TaskStateError('table is owned by another active legacy record run')
+
+
+# Ownership receipts never contain attempts, results, or budgets. All of those
+# remain in canonical record state. This nonce distinguishes same-process
+# ownership APIs without ever treating a reused/live PID as safe to steal.
+_PROCESS_CLAIM_IDENTITY = os.urandom(16).hex()
+
+
+def table_claim_path(state_root: str | Path, base_token: str, table_id: str) -> Path:
+    return canonical_state_path(state_root, base_token, table_id, 'scope').parent.parent / 'table-claim.json'
+
+
+@contextmanager
+def _table_claim_transaction(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(path.with_name('.table-claim.lock'), os.O_CREAT | os.O_RDWR, 0o600)
+    deadline = time.monotonic() + 5
+    try:
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TaskStateError('table ownership claim lock is busy')
+                time.sleep(.02)
+        receipt = None
+        if path.exists():
+            try:
+                receipt = json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, ValueError) as error:
+                raise TaskStateError('invalid table ownership receipt') from error
+            expected = {'schema_version', 'run_id', 'kind', 'pid', 'process_identity', 'phase', 'runs_root'}
+            if (not isinstance(receipt, dict) or set(receipt) != expected
+                    or receipt['schema_version'] != 1 or receipt['kind'] not in ('legacy', 'session')
+                    or receipt['phase'] not in ('initializing', 'active', 'checkpointed')
+                    or type(receipt['pid']) is not int or receipt['pid'] <= 0
+                    or not all(isinstance(receipt[k], str) and receipt[k] for k in ('run_id', 'process_identity', 'runs_root'))):
+                raise TaskStateError('invalid table ownership receipt')
+        yield receipt
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+
+def _claim_process_alive(receipt: dict) -> bool:
+    # An alive/reused PID always blocks. False negatives only delay recovery;
+    # process death cannot authorize skipping canonical paid checkpoints.
+    try:
+        os.kill(receipt['pid'], 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _table_record_states(claim_path: Path) -> list[dict]:
+    return [load_state(path) for path in (claim_path.parent / 'records').glob('*.json')]
+
+
+def _paid_checkpoint_requires_recovery(states: list[dict], receipt: dict, new_kind: str) -> bool:
+    for state in states:
+        if _unresolved_generation_targets(state):
+            return True
+        if state['current_target'] is None:
+            continue
+        target = state['targets'][state['current_target']]
+        # Only a legacy recovery invocation can resume a known complete legacy
+        # raster. An absent file never establishes confirmed tool failure.
+        if new_kind != 'legacy' or target['session']['requests']:
+            return True
+        history = target['attempt_history'][-1]
+        artifact = Path(receipt['runs_root']) / history['run_id'] / state['record_id'] / 'generated_images' / history['artifact_name']
+        if artifact.is_symlink() or not artifact.is_file():
+            return True
+        try:
+            try:
+                from scripts import image_qc
+            except ImportError:  # pragma: no cover - standalone import
+                import image_qc
+            image_qc.validate_decodable_raster(artifact)
+            artifact_digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+            for report in target['qc_reports']:
+                if report.get('artifact_name') == artifact.name and report.get('artifact_sha256') != artifact_digest:
+                    return True
+        except (OSError, ValueError):
+            return True
+    return False
+
+
+def claim_table_run(state_root: str | Path, base_token: str, table_id: str,
+                    run_id: str, kind: str, *, runs_root: str | Path) -> None:
+    """Claim before preflight writes/planning; hold flock only for this change."""
+    if kind not in ('legacy', 'session'):
+        raise TaskStateError('invalid table ownership kind')
+    _nonempty_string(run_id, 'run_id')
+    path = table_claim_path(state_root, base_token, table_id)
+    with _table_claim_transaction(path) as receipt:
+        if receipt is not None and receipt['run_id'] == run_id and receipt['kind'] == kind:
+            if kind == 'legacy' and receipt['phase'] == 'checkpointed':
+                if _paid_checkpoint_requires_recovery(_table_record_states(path),receipt,kind):
+                    raise TaskStateError('legacy paid checkpoint requires original result recovery or confirmed failure')
+                receipt['phase']='active';_atomic_write(path,receipt)
+            if kind == 'legacy' and (receipt['pid'] != os.getpid() or receipt['process_identity'] != _PROCESS_CLAIM_IDENTITY):
+                raise TaskStateError('legacy table claim belongs to another process')
+            return
+        states = _table_record_states(path)
+        if receipt is not None:
+            if receipt['kind'] == 'session' and receipt['phase'] == 'active':
+                raise TaskStateError('table is owned by another active session claim')
+            if receipt['phase'] != 'checkpointed' and _claim_process_alive(receipt):
+                raise TaskStateError('table is owned by another active process claim')
+            if _paid_checkpoint_requires_recovery(states, receipt, kind):
+                raise TaskStateError('dead table owner has a paid checkpoint requiring original result recovery or confirmed failure')
+        assert_table_session_owner(state_root, base_token, table_id, run_id,
+                                   reject_legacy=(kind == 'session'))
+        _atomic_write(path, {'schema_version': 1, 'run_id': run_id, 'kind': kind,
+                            'pid': os.getpid(), 'process_identity': _PROCESS_CLAIM_IDENTITY,
+                            'phase': 'initializing' if kind == 'session' else 'active',
+                            'runs_root': str(Path(runs_root).resolve())})
+
+
+def activate_table_run(state_root: str | Path, base_token: str, table_id: str, run_id: str) -> None:
+    path = table_claim_path(state_root, base_token, table_id)
+    with _table_claim_transaction(path) as receipt:
+        if receipt is None or receipt['run_id'] != run_id:
+            raise TaskStateError('table claim ownership changed before activation')
+        if receipt['phase'] != 'active':
+            receipt['phase'] = 'active'
+            _atomic_write(path, receipt)
+
+
+def release_table_run(state_root: str | Path, base_token: str, table_id: str,
+                      run_id: str, *, unused: bool = False) -> bool:
+    """Release only safe completed/unused ownership, never a paid checkpoint."""
+    path = table_claim_path(state_root, base_token, table_id)
+    with _table_claim_transaction(path) as receipt:
+        if receipt is None or receipt['run_id'] != run_id:
+            return False
+        states = _table_record_states(path)
+        for state in states:
+            if state['run_id'] != run_id:
+                continue
+            if state['current_target'] is not None or _unresolved_generation_targets(state):
+                if receipt['kind']=='legacy':
+                    receipt['phase']='checkpointed'
+                    _atomic_write(path,receipt)
+                return False
+            if unused and any(t['session']['requests'] for t in state['targets'].values()):
+                return False
+            if receipt['kind'] == 'session' and not unused:
+                if any(state['targets'][t]['status'] not in ('success', 'failed') for t in state['target_tokens']):
+                    return False
+        path.unlink()
+        _fsync_directory(path.parent)
+        return True

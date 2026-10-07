@@ -1023,6 +1023,14 @@ class TableScheduler:
             return frozenset(self._active)
 
     def run(self, config: TableConfig) -> TableResult:
+        try:
+            return self._run_claimed(config)
+        finally:
+            release = getattr(self._runtime.adapter, 'release_table_claim', None)
+            if callable(release):
+                release()
+
+    def _run_claimed(self, config: TableConfig) -> TableResult:
         if not isinstance(config, TableConfig):
             raise TypeError("table configuration is required")
         limits = (
@@ -1107,6 +1115,9 @@ class TableScheduler:
             scope = adapter.resolve_base(config.base_url, base)
             if not isinstance(scope, TableScope):
                 raise PreflightError("Base resolver did not return exact table scope")
+            claim = getattr(adapter, 'claim_table', None)
+            if callable(claim):
+                claim(scope)
             adapter.authenticate(scope, base)
             schema = adapter.load_schema(scope, base)
             _validate_schema(schema)

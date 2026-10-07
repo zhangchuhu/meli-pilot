@@ -917,6 +917,21 @@ class ProductionTableAdapter:
         self._table_events = TimingEventLog(self._run_dir / "events.ndjson")
         self._ark_gate: SharedArkGate | None = None
 
+    def claim_table(self, scope: TableScope) -> None:
+        task_state.claim_table_run(
+            self._state_root, scope.app_token, scope.table_id, self._run_id,
+            'legacy', runs_root=self._runs_root,
+        )
+        self._claimed_table = scope
+
+    def release_table_claim(self) -> None:
+        scope = getattr(self, '_claimed_table', None)
+        if scope is not None:
+            task_state.release_table_run(
+                self._state_root, scope.app_token, scope.table_id, self._run_id,
+            )
+            self._claimed_table = None
+
     def timed_phase(
             self, phase: str, record_id: str, target_id: str,
     ) -> Any:

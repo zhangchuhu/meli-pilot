@@ -214,14 +214,28 @@ class SessionRunner:
             base=self.base_factory(directory)
             adapter=SessionMaterializer(run_id=rid,run_dir=directory,runs_root=self.runs_root,state_root=self.state_root,base_service=base,ark_client=None)
             bounded=BoundedBase(base,read_semaphore=threading.BoundedSemaphore(1),write_semaphore=threading.BoundedSemaphore(1))
-            scope=adapter.resolve_base(url,bounded);adapter.authenticate(scope,bounded)
-            schema=adapter.load_schema(scope,bounded);_validate_schema(schema)
-            task_state.assert_table_session_owner(self.state_root,scope.app_token,scope.table_id,rid,reject_legacy=True)
-            contexts=adapter.list_records(scope,schema,retry_failed=retry_failed,qc_mode='automatic',base=bounded,record_limit=record_limit)
-            index={'schema_version':1,'run_id':rid,'base_url':url,'scope':asdict(scope),'schema':[asdict(f) for f in schema.fields], 'host':host,'planner':planner,'generator':generator,'reviewer':reviewer,'capabilities':caps,'retry_failed':retry_failed,'record_limit':record_limit,'queue':[self._entry(c,adapter) for c in contexts]}
-            write_json(self._index_path(rid),index)
-            self._metrics(index)
-            return {'run_id':rid,**self._status(index)}
+            scope=adapter.resolve_base(url,bounded)
+            task_state.claim_table_run(self.state_root,scope.app_token,scope.table_id,rid,'session',runs_root=self.runs_root)
+            try:
+                adapter.authenticate(scope,bounded)
+                schema=adapter.load_schema(scope,bounded);_validate_schema(schema)
+                task_state.assert_table_session_owner(self.state_root,scope.app_token,scope.table_id,rid,reject_legacy=True)
+                contexts=adapter.list_records(scope,schema,retry_failed=retry_failed,qc_mode='automatic',base=bounded,record_limit=record_limit)
+                index={'schema_version':1,'run_id':rid,'base_url':url,'scope':asdict(scope),'schema':[asdict(f) for f in schema.fields], 'host':host,'planner':planner,'generator':generator,'reviewer':reviewer,'capabilities':caps,'retry_failed':retry_failed,'record_limit':record_limit,'queue':[self._entry(c,adapter) for c in contexts]}
+                write_json(self._index_path(rid),index)
+                self._metrics(index)
+                task_state.activate_table_run(self.state_root,scope.app_token,scope.table_id,rid)
+                if not index['queue']:task_state.release_table_run(self.state_root,scope.app_token,scope.table_id,rid)
+                return {'run_id':rid,**self._status(index)}
+            except BaseException:
+                task_state.release_table_run(self.state_root,scope.app_token,scope.table_id,rid,unused=True)
+                raise
+
+    def _claim(self,index):
+        if all(e['terminal'] is not None for e in index['queue']):
+            return
+        scope=TableScope(**index['scope'])
+        task_state.claim_table_run(self.state_root,scope.app_token,scope.table_id,index['run_id'],'session',runs_root=self.runs_root)
 
     def _manifest(self,entry,token,plan=None,candidate=None,candidates=None):
         targets=[i for i in entry['images']['target'] if i['attachment_id']==token]
@@ -300,7 +314,7 @@ class SessionRunner:
 
     def next(self,rid):
         with self._lock():
-            index=self._index(rid);adapter,base,scope,schema=self._runtime(index)
+            index=self._index(rid);self._claim(index);adapter,base,scope,schema=self._runtime(index)
             task_state.assert_table_session_owner(self.state_root,scope.app_token,scope.table_id,rid,reject_legacy=True)
             for entry in index['queue']:
                 if entry['terminal'] is not None:continue
@@ -333,6 +347,7 @@ class SessionRunner:
                         entry['terminal']=status;write_json(self._index_path(rid),index);break
                 else:raise ValueError('deterministic advancement exceeded its bound')
             self._metrics(index)
+            task_state.release_table_run(self.state_root,scope.app_token,scope.table_id,rid)
             return {'action':'completed','run_id':rid,**self._status(index)}
 
     def _advance(self,index,entry):
@@ -479,7 +494,7 @@ class SessionRunner:
 
     def dispatch(self,rid,request_id):
         with self._lock():
-            index=self._index(rid);entry,token,request=self._locate(index,request_id)
+            index=self._index(rid);self._claim(index);entry,token,request=self._locate(index,request_id)
             if request['kind']!='generate_candidate':raise ValueError('dispatch is only applicable to generate')
             if request['capabilities']!=index['capabilities']['generation']:raise ValueError('generation backend capabilities changed after preparation')
             with task_state.state_transaction(entry['state_file']) as state:
@@ -492,7 +507,7 @@ class SessionRunner:
     def submit(self,kind,rid,request_id,result_file):
         raw=Path(result_file).read_text(encoding='utf-8')
         with self._lock():
-            index=self._index(rid);entry,token,request=self._locate(index,request_id)
+            index=self._index(rid);self._claim(index);entry,token,request=self._locate(index,request_id)
             expected={'plan':('select_references',),'inventory':('read_inventory','adjudicate_inventory'),'qc':('review_candidate','adjudicate_qc'),'comparison':('compare_candidates',)}
             if kind not in expected or request['kind'] not in expected[kind]:raise ValueError('submission command does not match local request stage')
             state=task_state.load_state(entry['state_file']);target=state['targets'][token]
@@ -530,7 +545,7 @@ class SessionRunner:
 
     def submit_image(self,rid,request_id,image):
         with self._lock():
-            index=self._index(rid);entry,token,request=self._locate(index,request_id)
+            index=self._index(rid);self._claim(index);entry,token,request=self._locate(index,request_id)
             if request['kind']!='generate_candidate' or request['status']=='requested':raise ValueError('image import requires a dispatched generation')
             source=Path(image).resolve(strict=True)
             image_qc.validate_image(source);info=image_qc.validate_decodable_raster(source)
@@ -564,7 +579,7 @@ class SessionRunner:
         error=read_json(error_file)
         if not isinstance(error,dict) or set(error) not in ({'outcome','error'},{'outcome','error','host_task_id'}) or error['outcome'] not in ('unknown','failed','unavailable') or not isinstance(error['error'],str):raise ValueError('error envelope fields are invalid')
         with self._lock():
-            index=self._index(rid);entry,token,request=self._locate(index,request_id)
+            index=self._index(rid);self._claim(index);entry,token,request=self._locate(index,request_id)
             with task_state.state_transaction(entry['state_file']) as state:
                 task_state.assert_session_owner(state,rid)
                 if request['kind']=='generate_candidate':
@@ -586,7 +601,7 @@ class SessionRunner:
 
     def resume(self,rid):
         with self._lock():
-            index=self._index(rid);adapter,base,scope,schema=self._runtime(index)
+            index=self._index(rid);self._claim(index);adapter,base,scope,schema=self._runtime(index)
             actual=adapter.resolve_base(index['base_url'],base)
             if actual!=scope:raise ValueError('resume scope changed')
             actual_schema=adapter.load_schema(scope,base);_validate_schema(actual_schema)

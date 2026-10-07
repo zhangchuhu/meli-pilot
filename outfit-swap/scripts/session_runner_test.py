@@ -383,9 +383,9 @@ else:raise SystemExit(8)
         self.assertEqual(task_state.load_state(entry['state_file'])['targets']['target_1']['session']['planning_source'],'planner-checkpoint')
 
     def test_two_preflighted_runs_claim_only_one_writer_on_first_next(self):
-        first=self.start()['run_id'];second=self.start()['run_id']
+        first=self.start()['run_id']
+        with self.assertRaisesRegex(ValueError,'owned|another|active|claim'):self.start()
         a=self.engine.next(first)
-        with self.assertRaisesRegex(ValueError,'owned|another|active'):self.engine.next(second)
         self.assertEqual(self.engine.next(first)['request_id'],a['request_id'])
     def test_review_submission_rechecks_actual_candidate_bytes(self):
         rid,g=self.generation();a=self.import_candidate(rid,g)
@@ -456,3 +456,131 @@ else:raise SystemExit(8)
         self.assertIs(result,pending)
         self.assertFalse(stop.is_set())
         self.assertEqual(task_state.load_state(path)['targets']['target_1']['status'],'running')
+
+    def legacy_runtime(self, worker):
+        from scripts.run_table import TableRuntime,TableScheduler,TableConfig
+        rid='legacy-'+runner.uuid.uuid4().hex;directory=self.root/'runs'/rid;directory.mkdir(parents=True)
+        if self.base is None:self.base=BaseTransport(directory,self.image)
+        self.base.run_dir=directory
+        adapter=runner.materialization.ProductionTableAdapter(run_id=rid,run_dir=directory,runs_root=self.root/'runs',state_root=self.root/'state',base_service=self.base,ark_client=None)
+        adapter.bind_shared_ark=lambda *args:None
+        # The worker is real orchestration's planning boundary; external visual
+        # transport is deliberately absent. Service factory retains finalizer.
+        runtime=TableRuntime(adapter,self.base,object(),object(),worker=worker)
+        return TableScheduler(runtime),TableConfig(URL,record_concurrency=1),adapter
+    def test_session_first_start_blocks_legacy_planning_before_any_action(self):
+        from scripts.run_record import RecordResult
+        rid=self.start()['run_id']
+        scheduler,config,adapter=self.legacy_runtime(lambda ctx,svc:self.fail('legacy planner must not start'))
+        with self.assertRaises(runner.materialization.PreflightError):scheduler.run(config)
+        self.assertEqual(self.engine.next(rid)['action'],'select_references')
+    def test_legacy_first_planning_claim_blocks_other_view_record_then_releases(self):
+        from scripts.run_record import RecordResult
+        from concurrent.futures import ThreadPoolExecutor
+        entered=threading.Event();finish=threading.Event()
+        def worker(ctx,svc):
+            entered.set();finish.wait(5);return RecordResult(ctx.record_id,'failed',0)
+        scheduler,config,adapter=self.legacy_runtime(worker)
+        with ThreadPoolExecutor(1) as executor:
+            future=executor.submit(scheduler.run,config)
+            self.assertTrue(entered.wait(3))
+            self.base.records[0]['record_id']='rec_2'
+            try:
+                with self.assertRaisesRegex(ValueError,'claim|owned|active|table'):
+                    self.start()
+            finally:finish.set()
+            self.assertEqual(future.result(timeout=5).failed,1)
+        self.assertEqual(self.start()['selected'],1)
+    def test_legacy_preflight_failure_releases_unused_table_claim(self):
+        scheduler,config,adapter=self.legacy_runtime(lambda *args:self.fail('no worker'))
+        original=copy.deepcopy(self.base.records)
+        self.base.records[0]['fields']['原图']=[{'file_token':False}]
+        with self.assertRaises(runner.materialization.PreflightError):scheduler.run(config)
+        self.base.records=original
+        self.assertEqual(self.start()['selected'],1)
+    def test_session_preflight_failure_releases_unused_claim(self):
+        self.base=BaseTransport(self.root,self.image)
+        original=copy.deepcopy(self.base.records)
+        self.base.records[0]['fields']['原图']=[{'file_token':False}]
+        with self.assertRaises(runner.materialization.PreflightError):self.start()
+        self.base.records=original
+        self.assertEqual(self.start()['selected'],1)
+    def test_dead_legacy_startup_receipt_recovers_without_paid_checkpoint(self):
+        import subprocess,sys
+        code='from scripts import task_state; task_state.claim_table_run('+repr(str(self.root/'state'))+',"app_exact","tbl_exact","dead-start","legacy",runs_root='+repr(str(self.root/'runs'))+')'
+        result=subprocess.run([sys.executable,'-c',code],cwd=Path(__file__).resolve().parents[1],capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(self.start()['selected'],1)
+    def test_dead_legacy_paid_checkpoint_requires_original_artifact_or_known_failure(self):
+        import subprocess,sys
+        code='''from pathlib import Path
+from scripts import task_state
+root=Path(%r)
+task_state.claim_table_run(root/'state','app_exact','tbl_exact','dead-paid','legacy',runs_root=root/'runs')
+p=task_state.canonical_state_path(root/'state','app_exact','tbl_exact','rec_1');p.parent.mkdir(parents=True,exist_ok=True)
+s=task_state.new_state(record_id='rec_1',run_id='dead-paid',source_tokens=['source_1'],target_tokens=['target_1'],started_at='now')
+task_state.begin_attempt(s,target_token='target_1',classification='front',reference_tokens=['source_1'],prompt='paid prompt',model='legacy-model',updated_at='now')
+task_state.save_state(p,s)
+'''%str(self.root)
+        result=subprocess.run([sys.executable,'-c',code],cwd=Path(__file__).resolve().parents[1],capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        with self.assertRaisesRegex(ValueError,'original|unknown|paid|recover'):self.start()
+        p=task_state.canonical_state_path(self.root/'state','app_exact','tbl_exact','rec_1')
+        state=task_state.load_state(p);self.assertEqual(state['targets']['target_1']['attempts'],1)
+        task_state.record_failure(state,target_token='target_1',error='explicitly confirmed original generation failure',updated_at=runner.now());task_state.save_state(p,state)
+        self.assertEqual(self.start()['selected'],1)
+    def test_session_receipt_never_expires_unknown_generation_on_cli_process_exit(self):
+        rid,g=self.generation();self.engine.dispatch(rid,g['request_id'])
+        claim=task_state.table_claim_path(self.root/'state','app_exact','tbl_exact')
+        data=json.loads(claim.read_text());data['pid']=99999999;runner.write_json(claim,data)
+        with self.assertRaisesRegex(ValueError,'claim|owned|active|table'):self.start()
+        self.assertEqual(self.engine.resume(rid)['request_id'],g['request_id'])
+        self.assertEqual(self.engine.status(rid)['metrics']['generation_requests'],1)
+    def test_short_claim_lock_not_held_through_legacy_planning(self):
+        import fcntl
+        from scripts.run_record import RecordResult
+        from concurrent.futures import ThreadPoolExecutor
+        entered=threading.Event();finish=threading.Event()
+        def worker(ctx,svc):entered.set();finish.wait(5);return RecordResult(ctx.record_id,'failed',0)
+        scheduler,config,adapter=self.legacy_runtime(worker)
+        with ThreadPoolExecutor(1) as executor:
+            future=executor.submit(scheduler.run,config);self.assertTrue(entered.wait(3))
+            try:
+                claim=task_state.table_claim_path(self.root/'state','app_exact','tbl_exact')
+                with claim.with_name('.table-claim.lock').open('a+b') as lock:
+                    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);fcntl.flock(lock,fcntl.LOCK_UN)
+            finally:finish.set()
+            future.result(timeout=5)
+
+    def test_finished_legacy_process_requires_checkpoint_recovery_without_pin_to_live_pid(self):
+        from scripts.run_record import RecordResult
+        def worker(ctx,svc):
+            p=Path(ctx.task_dir)/'manifest.json';s=task_state.load_state(p)
+            task_state.begin_attempt(s,target_token='target_1',classification='front',reference_tokens=['source_1'],prompt='paid',model='legacy',updated_at=runner.now());task_state.save_state(p,s)
+            return RecordResult(ctx.record_id,'stopped',0)
+        scheduler,config,adapter=self.legacy_runtime(worker)
+        self.assertEqual(scheduler.run(config).stopped,1)
+        claim=task_state.table_claim_path(self.root/'state','app_exact','tbl_exact')
+        self.assertEqual(json.loads(claim.read_text())['phase'],'checkpointed')
+        with self.assertRaisesRegex(ValueError,'original|paid|recover'):self.start()
+        p=task_state.canonical_state_path(self.root/'state','app_exact','tbl_exact','rec_1');s=task_state.load_state(p)
+        task_state.record_failure(s,target_token='target_1',error='original failure confirmed',updated_at=runner.now());task_state.save_state(p,s)
+        self.assertEqual(self.start()['selected'],1)
+    def test_dead_legacy_recovery_requires_decodable_original_artifact_and_preserves_attempt(self):
+        import subprocess,sys
+        code='''from pathlib import Path
+from scripts import task_state
+r=Path(%r)
+task_state.claim_table_run(r/'state','app_exact','tbl_exact','dead-raster','legacy',runs_root=r/'runs')
+p=task_state.canonical_state_path(r/'state','app_exact','tbl_exact','rec_1');p.parent.mkdir(parents=True,exist_ok=True)
+s=task_state.new_state(record_id='rec_1',run_id='dead-raster',source_tokens=['source_1'],target_tokens=['target_1'],started_at='now')
+task_state.begin_attempt(s,target_token='target_1',classification='front',reference_tokens=['source_1'],prompt='paid',model='legacy',updated_at='now');task_state.save_state(p,s)
+'''%str(self.root)
+        result=subprocess.run([sys.executable,'-c',code],cwd=Path(__file__).resolve().parents[1],capture_output=True,text=True);self.assertEqual(result.returncode,0,result.stderr)
+        p=task_state.canonical_state_path(self.root/'state','app_exact','tbl_exact','rec_1');s=task_state.load_state(p);h=s['targets']['target_1']['attempt_history'][-1]
+        artifact=self.root/'runs'/'dead-raster'/'rec_1'/'generated_images'/h['artifact_name'];artifact.parent.mkdir(parents=True);artifact.write_bytes(b'not a raster')
+        with self.assertRaisesRegex(ValueError,'paid|original|recover'):task_state.claim_table_run(self.root/'state','app_exact','tbl_exact','recover','legacy',runs_root=self.root/'runs')
+        _write_png(artifact)
+        task_state.claim_table_run(self.root/'state','app_exact','tbl_exact','recover','legacy',runs_root=self.root/'runs')
+        self.assertEqual(task_state.load_state(p)['targets']['target_1']['attempts'],1)
+        self.assertEqual(task_state.load_state(p)['targets']['target_1']['status'],'running')
