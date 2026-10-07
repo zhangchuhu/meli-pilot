@@ -234,6 +234,15 @@ class SessionStateTest(unittest.TestCase):
         self.assertIn('result_import', request, 'unknown result imports require durable provenance')
         self.assertEqual(request['result_import'], {'imported_at': 'done', 'from_unknown': True})
 
+    def test_json_type_changes_are_conflicting_replays(self):
+        self.create(payload={'value': True})
+        with self.assertRaises(task_state.TaskStateError):
+            self.create(payload={'value': 1})
+        self.dispatch()
+        self.submit({'value': True})
+        with self.assertRaises(task_state.TaskStateError):
+            self.submit({'value': 1})
+
     def test_transaction_persists_revision_rolls_back_and_times_out_busy_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'state.json'

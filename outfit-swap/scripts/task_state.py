@@ -1995,7 +1995,7 @@ def create_external_request(state: dict, *, target_token: str, request_id: str, 
     for request in session['requests']:
         if request['request_id'] == request_id:
             if (request['kind'] != kind or request['binding'] != binding
-                    or request['payload'] != payload or request['capabilities'] != caps
+                    or request['payload_digest'] != _json_digest(payload) or request['capabilities'] != caps
                     or request['cycle'] != session['cycle']):
                 raise TaskStateError('external request identity is already bound to different inputs')
             return copy.deepcopy(request)
@@ -2090,7 +2090,7 @@ def submit_external_result(state: dict, *, target_token: str, request_id: str,
         raise TaskStateError('stale or conflicting external result binding')
     result = _bounded_json(result, 'external result')
     if request['status'] == 'resolved':
-        if result != request['result']:
+        if _json_digest(result) != request['result_digest']:
             raise TaskStateError('accepted external result cannot be replaced')
         return copy.deepcopy(request)
     if request['status'] in ('requested', 'stale'):
