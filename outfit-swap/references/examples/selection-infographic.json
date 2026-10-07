@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "request_id": "synthetic-selection-infographic",
+  "input_digest": "cb631eaf51ac0d22c6473d863224218731c55ad6f0ce949076190b4c4a2fb929",
+  "classification": "infographic",
+  "source_evidence": [
+    {
+      "source_id": "source_001",
+      "angle": "back",
+      "roles": [
+        "model",
+        "hem_detail",
+        "instance:hem detail dress"
+      ],
+      "information_score": 85
+    },
+    {
+      "source_id": "source_002",
+      "angle": "front",
+      "roles": [
+        "model",
+        "closure_detail",
+        "instance:main model dress"
+      ],
+      "information_score": 95
+    }
+  ],
+  "selected_reference_ids": [
+    "source_002",
+    "source_001"
+  ],
+  "garment_facts": {
+    "required": [
+      "garment_type:dress",
+      "closure:buttons"
+    ],
+    "forbidden": [
+      "decoration:bow"
+    ]
+  },
+  "garment_instances": [
+    "dress"
+  ]
+}

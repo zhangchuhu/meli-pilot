@@ -251,9 +251,6 @@ def forbidden_source_findings(documents: dict[str, str]) -> list[str]:
         ("direct urllib3 client", re.compile(r"\burllib3\s*\.\s*(?:PoolManager|request)\b")),
         ("direct stdlib HTTP client", re.compile(r"\bhttp\s*\.\s*client\b")),
         ("Feishu HTTP endpoint", re.compile(r"/open[-_]apis/")),
-        ("built-in image generator", re.compile(
-            r"\bimage_gen\s*(?:\.|__)\s*imagegen\b",
-        )),
     )
     urllib_pattern = re.compile(
         r"(?:\burllib\s*\.\s*request\b|\bfrom\s+urllib\s+import\s+request\b)",
@@ -265,6 +262,9 @@ def forbidden_source_findings(documents: dict[str, str]) -> list[str]:
         for label, pattern in patterns:
             if pattern.search(source):
                 findings.append(f"{name}: {label}")
+        # Native tools are host instructions in Markdown, never Python APIs.
+        if name.endswith(".py") and re.search(r"\bimage_gen\s*(?:\.|__)\s*imagegen\b", source):
+            findings.append(f"{name}: built-in image generator")
         if urllib_pattern.search(source):
             if name != ARK_HTTP_MODULE:
                 findings.append(f"{name}: direct urllib client")
@@ -398,19 +398,7 @@ class SkillContractTest(unittest.TestCase):
             with self.subTest(path=path.name):
                 self.assertTrue(path.is_file(), f"missing reference: {path.name}")
 
-    def test_normal_entry_contract_and_runtime_defaults_agree(self) -> None:
-        self.assertIn(
-            "python3 scripts/run_table.py '<table-url>'",
-            self.skill,
-        )
-        self.assertIn("table-level normal entry point", self.skill)
-        self.assertIn("--record-concurrency N", self.skill)
-        self.assertIn("defaults to `2`", self.skill)
-        self.assertIn("--record-limit N", self.skill)
-        self.assertIn("unbounded by default", self.skill)
-        self.assertIn("--retry-failed", self.skill)
-        self.assertIn("--qc-mode shadow", self.skill)
-
+    def test_legacy_cli_runtime_defaults_and_record_limit(self) -> None:
         captured: list[run_table.TableConfig] = []
 
         def execute(config: run_table.TableConfig) -> run_table.TableResult:
@@ -449,17 +437,6 @@ class SkillContractTest(unittest.TestCase):
         self.assertIn("original attachment order", state)
         self.assertIn("Completion order across records is not guaranteed", state)
 
-    def test_authorization_covers_seedream_and_ark_for_this_invocation(self) -> None:
-        self.assertIn("for this invocation", self.skill)
-        self.assertIn("Seedream", self.skill)
-        self.assertIn("Ark", self.skill)
-        self.assertIn("Do not pause for a separate image-transfer authorization", self.skill)
-        self.assertIn("Host approval remains authoritative", self.skill)
-
-    def test_retry_transition_is_explicit(self) -> None:
-        self.assertIn("scripts/task_state.py retry", self.skill)
-        self.assertIn("reset only current non-success targets", self.skill)
-
     def test_canonical_cross_run_state_and_empty_retry_are_explicit(self) -> None:
         self.assertIn("scripts/task_state.py bind", self.skill)
         self.assertIn("~/.codex/state/outfit-swap/tables", self.skill)
@@ -491,14 +468,6 @@ class SkillContractTest(unittest.TestCase):
             self.assertIn(f"references/{path.name}", self.skill)
         for script in set(RUNTIME_SCRIPTS) - set(INTERNAL_RUNTIME_SCRIPTS):
             self.assertIn(script, self.skill)
-
-    def test_no_persistent_run_lock_and_independent_invocations_unsupported(self) -> None:
-        state = self.references["task-state.md"]
-        self.assertIn("no persistent or cross-process run lock", state)
-        self.assertIn("simultaneous independent invocations are unsupported", state)
-        self.assertIn("process-local", state)
-        self.assertFalse((SKILL_ROOT / "scripts" / "run_lock.py").exists())
-        self.assertFalse((SKILL_ROOT / "scripts" / "run_lock_test.py").exists())
 
     def test_edit_contract_pins_tool_and_image_roles(self) -> None:
         self.assertIn("doubao_imagegen.py edit", self.all_markdown)
@@ -619,19 +588,6 @@ class SkillContractTest(unittest.TestCase):
             for field in ("secret", "api_key", "base64", "error", "prompt"):
                 with self.subTest(field=field), self.assertRaises(event_log.EventLogError):
                     log.append("record_started", record_id="record-1", **{field: "value"})
-
-    def test_skill_invocation_authorizes_doubao_image_transfer(self) -> None:
-        self.assertIn(
-            "Treat invocation of this skill with an exact table URL as authorization",
-            self.skill,
-        )
-        self.assertIn(
-            "send the selected target-person and garment-reference images to "
-            "Doubao/Seedream",
-            self.skill,
-        )
-        self.assertIn("Proceed without a separate skill-level confirmation", self.skill)
-        self.assertIn("Host approval remains authoritative", self.skill)
 
     def test_three_attempt_early_pass_and_garment_best_fallback_contract(self) -> None:
         qc = self.references["qc-and-failures.md"]
@@ -929,6 +885,14 @@ class SkillContractTest(unittest.TestCase):
         for name, source in fixtures.items():
             with self.subTest(name=name):
                 self.assertTrue(forbidden_execution_findings({"scripts/bad.py": source}))
+
+    def test_native_tool_guidance_is_allowed_but_python_invocation_is_rejected(self) -> None:
+        tool = "image_gen" + "." + "imagegen"
+        self.assertEqual(forbidden_source_findings({"references/native.md": tool}), [])
+        self.assertEqual(
+            forbidden_source_findings({"scripts/native.py": tool + "()"}),
+            ["scripts/native.py: built-in image generator"],
+        )
 
     def test_forbidden_scanner_detects_a_python_direct_client_fixture(self) -> None:
         direct_call = "requests" + "." + "post('https://example.invalid')"

@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "request_id": "synthetic-qc-1",
+  "candidate_sha256": "d70102d681737e33d9da908f52a5d06c689ab61511e021bdfb4e2803526635e3",
+  "plan_digest": "d345e1e679af37c33706971769c29a53b84abb81fc7a32697eec45723c941b54",
+  "input_digest": "cb631eaf51ac0d22c6473d863224218731c55ad6f0ce949076190b4c4a2fb929",
+  "review_round": 1,
+  "report": {
+    "schema_version": 1,
+    "candidate": "candidate_1",
+    "scores": {
+      "garment_construction": 95,
+      "color_material": 95,
+      "garment_details": 95,
+      "target_preservation": 95,
+      "text_layout": null
+    },
+    "critical_defects": [],
+    "primary_defect": null,
+    "evidence": [
+      "Synthetic example only: candidate front closure and hem would need visual comparison with primary and complementary originals."
+    ],
+    "confidence": 0.95,
+    "decision": "accept",
+    "exact_text": null,
+    "added_text": null,
+    "missing_text": null,
+    "instances_exact": null,
+    "panel_count_exact": null,
+    "panel_layout_exact": null
+  }
+}

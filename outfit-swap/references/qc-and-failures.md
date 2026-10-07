@@ -1,6 +1,6 @@
 # Automatic QC and failure handling
 
-Use this reference for artifact validation, Ark multimodal QC, retry decisions, third-attempt selection, shadow rollback, and failure classification. Automatic QC owns normal visual decisions; do not add a manual per-image approval or agent-inspection gate.
+This reference documents the **legacy automatic Ark/Seedream path** for artifact validation, retry, third-attempt selection, shadow rollback and failure classification. Automatic Ark QC owns that path's visual decisions. New host sessions instead use [Codex QC](qc-codex.md) and [session protocol](session-protocol.md), with the same local thresholds/ranking but explicit bounded host actions. No Ark dependency/fallback or manual per-image approval is added to sessions. Missing/uncertain session tools preserve waiting, not terminal record failure.
 
 ## Classification and deterministic evidence
 

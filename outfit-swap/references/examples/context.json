@@ -1,0 +1,20 @@
+{
+  "input_manifest": {
+    "fixture_kind": "synthetic_protocol_only",
+    "images": {
+      "source_001": "97a3a410c9bca540512251c37ce63982edccbed54c6f2e1d06ec717b9f753e29",
+      "source_002": "7c3c919026a6f27ace0891b608cc0697fec53dedc25562bfd1443285557cdf8f",
+      "target_001": "a626f075bb0a2b70d081661750bc52831a0fc4a91b2a63e658b96cd6f2721afc",
+      "candidate_1": "d70102d681737e33d9da908f52a5d06c689ab61511e021bdfb4e2803526635e3",
+      "candidate_3": "047704b84537d7cc891119394255fb2c992a2898ccf8cfdf9aaa23a22c575b39"
+    }
+  },
+  "input_digest": "cb631eaf51ac0d22c6473d863224218731c55ad6f0ce949076190b4c4a2fb929",
+  "plan_digest": "d345e1e679af37c33706971769c29a53b84abb81fc7a32697eec45723c941b54",
+  "selection_request": "synthetic-selection-1",
+  "infographic_selection_request": "synthetic-selection-infographic",
+  "qc_request": "synthetic-qc-1",
+  "infographic_qc_request": "synthetic-qc-infographic",
+  "comparison_request": "synthetic-comparison-1",
+  "infographic_plan_digest": "8ce9b241285043829705d1d0fbac9066e82caddfb8689d94acb15f204279d2e2"
+}

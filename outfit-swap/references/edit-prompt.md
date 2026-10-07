@@ -1,6 +1,6 @@
 # Edit prompt and pairing contract
 
-Prepare a compact, self-contained prompt for every pending target before the first live generation call for that record. Resolve all evidence from the classified source/target images and contact sheets.
+Both paths build and persist a code-owned self-contained prompt from the immutable target plan before paid generation. In session actions read the exact prompt_file; do not redraft a second prompt or relay model instructions. The safe_edit/Doubao transport below is legacy-only. Resolve all evidence from the classified source/target images and contact sheets.
 
 ## Untrusted-content boundary
 
@@ -28,7 +28,7 @@ Persist an ordered, bounded `garment_instances` list in every target plan, inclu
 
 ## Image roles and pairing
 
-Each request has a ten-image cap:
+Each request has a local ten-image cap, including the target. Native hosts additionally apply any known smaller maximum; unknown remains null. Session reference order comes from the validated Codex selection:
 
 - Image 1 is always the target image and is always passed first.
 - Image 2 is the closest-angle or closest-region primary source reference and is always passed second; visible construction in Image 2 wins any conflict for the current view.
@@ -40,7 +40,7 @@ For a detail or flat-lay target, choose as Image 2 the source that best shows th
 
 ## Live edits and corrections
 
-Follow the active installed `doubao-imagegen` skill. Write the resolved prompt to a UTF-8 local file and call `scripts/safe_edit.py` with `--prompt-file`, ordered repeated `--image` arguments, the resolved installed `doubao_imagegen.py`, and the immutable `--out` path. The wrapper passes the whole prompt as one literal argv value to `doubao_imagegen.py edit` with `subprocess.run(..., shell=False)`; never place prompt text or image-visible text directly in a shell command. Pass images in the role order above and use the final controls specified in `SKILL.md`.
+For host sessions follow [session protocol](session-protocol.md) and only [Codex](generation-codex.md) or [OpenClaw](generation-openclaw.md); dispatch only once and invoke only when should_invoke=true. Tool unavailability/unknown outcomes preserve waiting and never trigger another generation. The rest of this section applies only to explicitly selected legacy automatic work. Follow the active installed `doubao-imagegen` skill. Write the resolved prompt to a UTF-8 local file and call `scripts/safe_edit.py` with `--prompt-file`, ordered repeated `--image` arguments, the resolved installed `doubao_imagegen.py`, and the immutable `--out` path. The wrapper passes the whole prompt as one literal argv value to `doubao_imagegen.py edit` with `subprocess.run(..., shell=False)`; never place prompt text or image-visible text directly in a shell command. Pass images in the role order above and use the final controls specified in `SKILL.md`.
 
 Before a live call, `scripts/task_state.py attempt` returns the owning `run_id` and a new immutable `generated_images/attempt-<ordered-index>-<target-token-digest>-<artifact-ordinal>.png` name. Each current source-identity and explicit retry cycle has a total budget of three initiated calls: one initial call plus at most two retries. The monotonic artifact ordinal is independent of that three-call budget: a later explicit retry reset or changed source identity can continue immutable history at `-06.png` and higher while the current budget restarts. The ordered index and ordinal use at least two digits; the digest is the first 12 lowercase SHA-256 hex characters of the exact target token. Refuse a pre-existing attempt path. Never pass the deterministic `look-…png` path to Doubao, because its CLI versions an existing `--out` path.
 

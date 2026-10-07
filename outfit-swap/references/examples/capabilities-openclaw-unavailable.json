@@ -1,0 +1,21 @@
+{
+  "host": "openclaw",
+  "visual_model": {
+    "provider": "unknown",
+    "model": null,
+    "runtime": "unknown",
+    "provenance": "Local OpenClaw 2026.3.7 CLI help only; no verified Codex visual session metadata"
+  },
+  "generation": {
+    "backend_id": "openclaw.image_generate",
+    "supports_edit": false,
+    "max_input_images": null,
+    "size_mode": "unknown",
+    "timeout_seconds": null,
+    "result_delivery": "unknown",
+    "supports_query": false,
+    "version": "OpenClaw 2026.3.7 (42a1394)",
+    "provenance": "openclaw --version and --help observed 2026-10-07; image_generate session schema unavailable",
+    "model": null
+  }
+}

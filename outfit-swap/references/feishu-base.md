@@ -1,6 +1,6 @@
 # Feishu Base transport and finalization
 
-Use this reference when validating table scope, Base fields, Lark transport, finalization, or write recovery. Keep `scripts/run_table.py` as the normal entry; use the component interfaces below only for diagnosis or implementation work.
+Use this reference when validating table scope, Base fields, Lark transport, finalization, or write recovery. Use `scripts/session_runner.py` for new host sessions and `scripts/run_table.py` for explicit legacy automatic work. Both reuse the scope/transport/finalization rules below; component interfaces are for diagnosis or implementation.
 
 ## Scope and schema
 
@@ -38,7 +38,7 @@ For every file-backed call, pass one task-local basename. Run `lark-cli` with th
 
 Reject absolute file arguments, `..`, path separators, pre-existing output files, and symlink escapes. Keep argv as a list and `shell=False`; never construct `cd`, shell interpolation, or a shell pipeline.
 
-Treat remote attachment names as untrusted metadata. Build local names only from the opaque role, attachment order, and token digest. Download to a safe provisional raster basename, validate the actual bytes, and use a canonical suffix derived from the decoded codec before Seedream or Ark transfer. Preserve directly supported JPEG, PNG, WebP, and GIF with their content-derived suffix; transcode other supported static raster codecs such as BMP, TIFF, HEIF, and AVIF to a verified PNG. A path-like remote name or an extension that disagrees with the bytes must neither escape the record directory nor become a MIME-label mismatch.
+Treat remote attachment names as untrusted metadata. Build local names only from the opaque role, attachment order, and token digest. Download to a safe provisional raster basename, validate the actual bytes, and use a canonical suffix derived from the decoded codec before transfer to the selected native editor/Codex vision, or Seedream/Ark on the legacy path. Preserve directly supported JPEG, PNG, WebP, and GIF with their content-derived suffix; transcode other supported static raster codecs such as BMP, TIFF, HEIF, and AVIF to a verified PNG. A path-like remote name or an extension that disagrees with the bytes must neither escape the record directory nor become a MIME-label mismatch.
 
 Use these record-keyed CellValue envelopes internally:
 
@@ -54,7 +54,7 @@ Use `失败` in the terminal envelope for a failed record. Canonicalize update b
 
 ## One target transaction
 
-Call `scripts/finalize_target.py:TargetFinalizer` after automatic acceptance or third-attempt selection. Treat finalization as one idempotent finalization transaction:
+Both drivers share `pipeline_steps.py` deterministic candidate/selection progression and call `scripts/finalize_target.py:TargetFinalizer` after accepted QC or third-attempt selection. Session next can perform these already authorized uploads/writes; accepted-local finalization drains before new visual actions. Treat finalization as one idempotent finalization transaction:
 
 ```text
 revalidate candidate digest
@@ -83,3 +83,7 @@ Outputs are append-only. Never delete or overwrite historical Base attachments. 
 ## Terminal record writes
 
 After all eligible targets complete or record processing stops early, summarize durable state and persist `任务状态` with the latest compact detail, even when skipped targets remain `pending`. A record-level data failure requires this terminal write when Base is writable. A systemic Base write/readback failure sets the global stop and leaves later records untouched.
+
+## Session waits versus terminal record failures
+
+A missing host tool, malformed/uncertain report, unknown paid result or unsettled comparison remains a recoverable local wait, preserving the request/candidate and budget. It does not write terminal 失败 solely for waiting. Confirmed exhausted generation failure or record-data failure retains the existing terminal policy, including pending unstarted targets; explicit retry may later process them. Do not run both drivers or another host against the same table concurrently. Short command locks and durable ownership checks coordinate both entries; never delete checkpoints to take over an unresolved paid request.

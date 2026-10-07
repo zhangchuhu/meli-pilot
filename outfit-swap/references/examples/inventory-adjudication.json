@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "request_id": "synthetic-inventory-adjudication",
+  "target_digest": "a626f075bb0a2b70d081661750bc52831a0fc4a91b2a63e658b96cd6f2721afc",
+  "reading_round": 3,
+  "inventory": {
+    "visible_text": [
+      "FLOWY HEM",
+      "100% COTTON"
+    ],
+    "panels": [
+      "main model panel",
+      "hem detail panel"
+    ],
+    "garment_instances": [
+      "main model dress",
+      "hem detail dress"
+    ]
+  },
+  "confirmed": true
+}

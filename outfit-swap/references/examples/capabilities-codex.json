@@ -1,0 +1,21 @@
+{
+  "host": "codex",
+  "visual_model": {
+    "provider": "openai",
+    "model": null,
+    "runtime": "codex",
+    "provenance": "Codex host runtime metadata; actual visual model ID not exposed"
+  },
+  "generation": {
+    "backend_id": "codex.image_gen.imagegen",
+    "supports_edit": true,
+    "max_input_images": null,
+    "size_mode": "prompt_target_composition",
+    "timeout_seconds": null,
+    "result_delivery": "host_artifact_or_export",
+    "supports_query": false,
+    "version": "tool schema observed 2026-10-07; numeric tool version unknown",
+    "provenance": "Current session image_gen.imagegen description: referenced_image_paths array; model and maximum absent",
+    "model": null
+  }
+}
