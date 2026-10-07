@@ -1192,6 +1192,9 @@ def begin_attempt(state: dict[str, Any], *, target_token: str, classification: s
     """Start an attempt, recording only the prompt digest in persistent state."""
     _validate_state(state)
     target = _require_target(state, target_token)
+    active_request = target['session']['external_request']
+    if active_request is not None and capabilities is None:
+        raise TaskStateError('session generation must use its durable dispatch boundary')
     if target["attempts"] == MAX_ATTEMPTS:
         raise TaskStateError(f"target has exhausted attempts: {target_token}")
     if target["status"] != "pending":
@@ -2034,7 +2037,8 @@ def create_external_request(state: dict, *, target_token: str, request_id: str, 
         if 'candidate_sha256' not in binding or 'review_round' not in binding:
             raise TaskStateError('review requires candidate identity and round')
         prior = [request for request in current if request['kind'] in ('review_candidate', 'adjudicate_qc')
-                 and request['binding'].get('candidate_sha256') == binding['candidate_sha256']]
+                 and request['binding'].get('candidate_sha256') == binding['candidate_sha256']
+                 and request['payload'].get('artifact_name') == payload.get('artifact_name')]
         number = len(prior) + 1
         if number > 3 or binding['review_round'] != number or (kind == 'adjudicate_qc') != (number == 3):
             raise TaskStateError('review/adjudication exceeds bounded candidate rounds')
@@ -2235,3 +2239,28 @@ def state_transaction(path: str | Path, *, timeout_seconds: float = 5.0):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def assert_session_owner(state: dict, run_id: str) -> None:
+    """Persistent session checkpoints claim a record until terminal completion."""
+    _validate_state(state)
+    claimed = any(target['session']['requests'] for target in state['targets'].values())
+    unfinished = any(target['status'] not in ('success', 'failed') for target in state['targets'].values())
+    unresolved = any(target['session']['external_request'] is not None for target in state['targets'].values())
+    if claimed and (unfinished or unresolved) and state['run_id'] != run_id:
+        raise TaskStateError('canonical record is owned by another active session run')
+
+
+def assert_table_session_owner(state_root: str | Path, base_token: str, table_id: str, run_id: str, *, reject_legacy: bool = False) -> None:
+    """An unfinished canonical session owns the entire table across commands.
+
+    The checkpoints carry ownership; no permanent table lock is held. Legacy
+    recovery remains compatible, while a new host session conservatively
+    refuses an active legacy attempt belonging to another invocation.
+    """
+    directory = canonical_state_path(state_root, base_token, table_id, 'scope').parent
+    for path in directory.glob('*.json'):
+        state = load_state(path)
+        assert_session_owner(state, run_id)
+        if reject_legacy and state['current_target'] is not None and state['run_id'] != run_id:
+            raise TaskStateError('table is owned by another active legacy record run')

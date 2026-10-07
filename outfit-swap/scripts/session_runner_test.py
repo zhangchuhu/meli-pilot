@@ -1,0 +1,458 @@
+"""Offline durable host protocol tests; all pixels/state are real local artifacts."""
+import copy
+import hashlib
+import importlib
+import json
+import os
+import shutil
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+from scripts import task_state
+from scripts.lark_runner import RecordPage
+from scripts.production_runtime_test import _write_png, _table_schema
+from scripts.session_protocol_test import qc
+try:
+    from scripts import session_runner as runner
+except ImportError:
+    runner = None
+
+URL = 'https://example.invalid/base/app_exact?table=tbl_exact&view=vew_exact'
+CAPS = {'host': 'codex', 'visual_model': {'provider': 'openai', 'model': 'codex', 'provenance': 'host runtime'},
+        'generation': {'backend_id': 'codex.imagegen', 'supports_edit': True,
+        'max_input_images': None, 'size_mode': 'target_composition', 'timeout_seconds': None,
+        'result_delivery': 'local_file', 'supports_query': False, 'version': 'session schema 2026-10-07',
+        'provenance': 'installed image_gen tool description', 'model': None}}
+
+class BaseTransport:
+    def __init__(self, run_dir, image):
+        self.run_dir = run_dir
+        self.image = image
+        self.outputs = []
+        self.detail = ''
+        self.status = ['未开始']
+        self.downloads = []
+        self.fail_detail = False
+        self.records = [{'record_id': 'rec_1', 'fields': {'原图': [{'file_token': 'source_1', 'name': 'source.png'}],
+                '爆款图': [{'file_token': 'target_1', 'name': 'target.png'}], '输出图': [], '任务状态': ['未开始'], '处理明细': ''}}]
+    def resolve_base(self, url):
+        return {'data': {'base_token':'app_exact', 'table_id':'tbl_exact', 'view_id':'vew_exact'}}
+    def list_fields(self, **kw):
+        return {'items': [{'name': f.name, 'field_id': f.field_id, 'type': {'attachment':'attachment', 'text':'text', 'single_select':'single_select'}[f.kind],
+                           **({'options': list(f.options)} if f.options else {})} for f in _table_schema().fields], 'has_more': False}
+    def list_records_page(self, **kw):
+        p = self.run_dir / kw['output']
+        records=copy.deepcopy(self.records)
+        for r in records:
+            if r['record_id']=='rec_1':r['fields'].update({'输出图':self.outputs,'任务状态':self.status,'处理明细':self.detail})
+        p.write_text(''.join(json.dumps(r)+'\n' for r in records))
+        return RecordPage(p, len(self.records), False)
+    def register_record(self, *args): pass
+    def download_attachment(self, **kw):
+        self.downloads.append(kw['token'])
+        shutil.copyfile(self.image, kw['output'])
+    def upload_attachment(self, **kw):
+        entry = {'file_token': 'uploaded_1', 'name': Path(kw['file']).name}
+        self.outputs.append(entry)
+        return entry
+    def get_record(self, **kw):
+        return {'record': {'record_id':'rec_1', 'fields':{'输出图': self.outputs, '处理明细':self.detail, '任务状态':self.status}}}
+    def update_record_canonical(self, **kw):
+        data = json.loads(kw['canonical_payload'])['update_records']['rec_1']
+        if self.fail_detail:
+            raise OSError('fake detail outage')
+        self.detail = data.get('处理明细', self.detail)
+        self.status = data.get('任务状态', self.status)
+        return {'ok': True}
+
+class SessionRunnerTest(unittest.TestCase):
+    def setUp(self):
+        self.assertIsNotNone(runner, 'durable session runner is not implemented')
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.image = self.root/'image.png'
+        _write_png(self.image)
+        self.base = None
+        def factory(directory):
+            if self.base is None: self.base = BaseTransport(directory, self.image)
+            self.base.run_dir = directory
+            return self.base
+        self.engine = runner.SessionRunner(runs_root=self.root/'runs', state_root=self.root/'state', base_factory=factory)
+        self.capfile = self.root/'caps.json'
+        self.capfile.write_text(json.dumps(CAPS))
+    def start(self, **kw):
+        return self.engine.start(URL, host='codex', planner='codex-session', generator='codex-session', reviewer='codex-session', capabilities_file=self.capfile, **kw)
+    def submit(self, run_id, action, kind, data):
+        p=self.root/'result.json'; p.write_text(json.dumps(data))
+        return self.engine.submit(kind, run_id, action['request_id'], p)
+    def selection(self, a, infographic=False):
+        return {'schema_version':1, 'request_id':a['request_id'], 'input_digest':a['input_digest'],
+            'classification':'infographic' if infographic else 'front',
+            'source_evidence':[{'source_id':'source_001', 'angle':'front', 'roles':['model', 'instance:dress'] if infographic else ['model'], 'information_score':95}],
+            'selected_reference_ids':['source_001'], 'garment_facts':{'required':['garment_type:dress'], 'forbidden':[]}, 'garment_instances':['dress']}
+    def generation(self):
+        start=self.start(); run_id=start['run_id']; a=self.engine.next(run_id)
+        self.assertEqual(a['action'], 'select_references')
+        self.submit(run_id,a,'plan',self.selection(a))
+        g=self.engine.next(run_id)
+        self.assertEqual(g['action'], 'generate')
+        return run_id,g
+    def import_candidate(self, run_id,g):
+        self.engine.dispatch(run_id,g['request_id'])
+        self.engine.submit_image(run_id,g['request_id'],self.image)
+        return self.engine.next(run_id)
+    def review(self,a,score=95,confidence=.95):
+        r=qc(a['candidate_alias'], score);r['confidence']=confidence
+        return {'schema_version':1,'request_id':a['request_id'], 'candidate_sha256':a['candidate_sha256'],
+            'plan_digest':a['plan_digest'], 'input_digest':a['input_digest'], 'review_round':a['review_round'], 'report':r}
+    def test_repeated_next_dispatch_and_unknown_never_regenerate(self):
+        rid,g=self.generation()
+        self.assertEqual(self.engine.next(rid)['request_id'],g['request_id'])
+        self.assertTrue(self.engine.dispatch(rid,g['request_id'])['should_invoke'])
+        self.assertFalse(self.engine.dispatch(rid,g['request_id'])['should_invoke'])
+        a=self.engine.next(rid);self.assertEqual(a['action'],'awaiting_result')
+        e=self.root/'error.json';e.write_text(json.dumps({'outcome':'unknown','error':'tool disconnected'}))
+        self.engine.report_error(rid,g['request_id'],e)
+        self.assertEqual(self.engine.resume(rid)['request_id'],g['request_id'])
+        self.assertEqual(self.engine.status(rid)['metrics']['generation_requests'],1)
+        self.assertEqual(self.engine.status(rid)['metrics']['generation_unknown'],1)
+    def test_complete_import_qc_finalization_without_ark(self):
+        with mock.patch('scripts.production_runtime._make_ark_client', side_effect=AssertionError('Ark forbidden')):
+            rid,g=self.generation();a=self.import_candidate(rid,g)
+            self.assertEqual(a['action'],'review_candidate')
+            self.engine.submit_image(rid,g['request_id'],self.image)
+            self.submit(rid,a,'qc',self.review(a))
+            result=self.engine.next(rid)
+            self.assertEqual(result['action'],'completed')
+            self.assertEqual(result['succeeded'],1)
+            self.assertEqual(len(self.base.outputs),1)
+            self.assertEqual(self.base.status,['成功'])
+            self.assertEqual(self.engine.next(rid)['action'],'completed')
+            self.assertEqual(result['metrics']['ark_calls'],0)
+    def test_immutable_import_conflict_and_bad_images(self):
+        rid,g=self.generation();self.import_candidate(rid,g)
+        other=self.root/'other.png';_write_png(other,width=70)
+        with self.assertRaisesRegex(ValueError,'conflict|replaced'):
+            self.engine.submit_image(rid,g['request_id'],other)
+        bad=self.root/'bad.png';bad.write_text('not an image')
+        with self.assertRaises(ValueError):self.engine.submit_image(rid,g['request_id'],bad)
+    def test_low_confidence_one_reread_then_wait_keeps_one_generation(self):
+        rid,g=self.generation();a=self.import_candidate(rid,g)
+        self.submit(rid,a,'qc',self.review(a,confidence=.5))
+        b=self.engine.next(rid);self.assertEqual(b['review_round'],2)
+        self.submit(rid,b,'qc',self.review(b,confidence=.6))
+        c=self.engine.next(rid);self.assertEqual(c['action'],'stopped');self.assertEqual(c['reason'],'qc_unsettled')
+        self.assertEqual(self.engine.status(rid)['metrics']['generation_requests'],1)
+        self.assertEqual(self.engine.resume(rid)['reason'],'qc_unsettled')
+    def test_infographic_two_reads_and_divergence_adjudication(self):
+        rid=self.start()['run_id'];a=self.engine.next(rid)
+        self.submit(rid,a,'plan',self.selection(a,True))
+        for round_ in (1,2):
+            b=self.engine.next(rid);self.assertEqual(b['action'],'read_inventory');self.assertEqual(b['reading_round'],round_)
+            self.assertNotIn('readings',b)
+            d={'schema_version':1,'request_id':b['request_id'],'target_digest':b['target_digest'],'reading_round':round_,
+                'inventory':{'visible_text':['DRESS' if round_==1 else 'Dress'], 'panels':['main'], 'garment_instances':['dress']}}
+            self.submit(rid,b,'inventory',d)
+        c=self.engine.next(rid);self.assertEqual(c['action'],'adjudicate_inventory')
+        d.update(request_id=c['request_id'],reading_round=3,confirmed=True)
+        self.submit(rid,c,'inventory',d)
+        self.assertEqual(self.engine.next(rid)['action'],'generate')
+        self.assertEqual(self.engine.status(rid)['metrics']['inventory_requests'],3)
+    def test_invalid_qc_exhausts_corrections_without_new_generation(self):
+        rid,g=self.generation();a=self.import_candidate(rid,g)
+        d=self.review(a);d['candidate_sha256']='a'*64
+        for _ in range(3):
+            result=self.submit(rid,a,'qc',d);self.assertFalse(result['accepted'])
+        b=self.engine.next(rid);self.assertEqual(b['action'],'stopped')
+        self.assertEqual(self.engine.status(rid)['metrics']['structural_corrections'],2)
+        self.assertEqual(self.engine.status(rid)['metrics']['generation_requests'],1)
+    def test_status_is_read_only(self):
+        rid,g=self.generation()
+        before={p:p.read_bytes() for p in (self.root/'state').rglob('*.json')}
+        self.engine.status(rid)
+        self.assertEqual(before,{p:p.read_bytes() for p in (self.root/'state').rglob('*.json')})
+    def test_second_run_cannot_take_over_canonical_record(self):
+        rid,g=self.generation();self.engine.dispatch(rid,g['request_id'])
+        with self.assertRaisesRegex(ValueError,'owned|active|another'):
+            self.start()
+        self.assertEqual(self.engine.next(rid)['action'],'awaiting_result')
+    def test_finalizer_upload_checkpoint_survives_detail_failure(self):
+        rid,g=self.generation();a=self.import_candidate(rid,g)
+        self.submit(rid,a,'qc',self.review(a));self.base.fail_detail=True
+        self.assertEqual(self.engine.next(rid)['action'],'stopped')
+        self.assertEqual(len(self.base.outputs),1)
+        self.base.fail_detail=False
+        self.assertEqual(self.engine.resume(rid)['action'],'completed')
+        self.assertEqual(len(self.base.outputs),1)
+    def test_whole_view_validation_precedes_download_record_limit(self):
+        self.base=BaseTransport(self.root,self.image)
+        self.base.records.append({'record_id':'bad','fields':{'任务状态':['未开始'],'原图':[{'file_token':False}],'爆款图':[],'输出图':[]}})
+        with self.assertRaises((ValueError, runner.materialization.PreflightError)):self.start(record_limit=1)
+        self.assertEqual(self.base.downloads,[])
+    def test_openclaw_requires_verified_codex_visual_model(self):
+        caps=copy.deepcopy(CAPS);caps['host']='openclaw';caps['visual_model']['provider']='other'
+        self.capfile.write_text(json.dumps(caps))
+        with self.assertRaisesRegex(ValueError,'capability_missing'):
+            self.engine.start(URL,host='openclaw',planner='codex-session',generator='openclaw-session',reviewer='codex-session',capabilities_file=self.capfile)
+
+    def test_third_comparison_preserves_aliases_and_never_fourth_attempt(self):
+        rid,g=self.generation()
+        for ordinal in (1,2):
+            a=self.import_candidate(rid,g)
+            self.submit(rid,a,'qc',self.review(a,score=70))
+            g=self.engine.next(rid);self.assertEqual(g['action'],'generate');self.assertEqual(g['attempt'],ordinal+1)
+        comparison=self.import_candidate(rid,g)
+        self.assertEqual(comparison['action'],'compare_candidates')
+        reports=[qc(f'candidate_{i}',60+i) for i in (1,2,3)]
+        data={'schema_version':1,'request_id':comparison['request_id'],'input_digest':comparison['input_digest'],'plan_digest':comparison['plan_digest'],
+              'candidate_digests':comparison['candidate_digests'],'comparison':{'schema_version':1,'candidates':reports,'ranking':['candidate_3','candidate_2','candidate_1'],'selected_alias':'candidate_3'}}
+        wrong=copy.deepcopy(data);wrong['comparison']['ranking'].reverse()
+        self.assertFalse(self.submit(rid,comparison,'comparison',wrong)['accepted'])
+        self.assertTrue(self.submit(rid,comparison,'comparison',data)['accepted'])
+        result=self.engine.next(rid);self.assertEqual(result['action'],'completed');self.assertEqual(result['metrics']['generation_requests'],3)
+        state=task_state.load_state(self.engine._index(rid)['queue'][0]['state_file'])
+        self.assertEqual(state['targets']['target_1']['selection_reason']['strategy'],'best_of_budget')
+    def test_bad_third_generation_compares_prior_valid_candidates(self):
+        rid,g=self.generation()
+        for _ in (1,2):
+            a=self.import_candidate(rid,g);self.submit(rid,a,'qc',self.review(a,score=70));g=self.engine.next(rid)
+        self.engine.dispatch(rid,g['request_id'])
+        e=self.root/'error.json';e.write_text(json.dumps({'outcome':'failed','error':'confirmed renderer rejection'}))
+        self.engine.report_error(rid,g['request_id'],e)
+        a=self.engine.next(rid);self.assertEqual(a['action'],'compare_candidates');self.assertEqual(set(a['candidate_digests']),{'candidate_1','candidate_2'})
+        data={'schema_version':1,'request_id':a['request_id'],'input_digest':a['input_digest'],'plan_digest':a['plan_digest'],'candidate_digests':a['candidate_digests'],
+            'comparison':{'schema_version':1,'candidates':[qc('candidate_1',80),qc('candidate_2',75)],'ranking':['candidate_1','candidate_2'],'selected_alias':'candidate_1'}}
+        self.submit(rid,a,'comparison',data)
+        self.assertEqual(self.engine.next(rid)['action'],'completed')
+        self.assertEqual(self.engine.status(rid)['metrics']['generation_requests'],3)
+    def test_source_change_unknown_resume_preserves_original_import(self):
+        rid,g=self.generation();self.engine.dispatch(rid,g['request_id'])
+        self.base.records[0]['fields']['原图']=[{'file_token':'new_source','name':'new.png'}]
+        self.assertEqual(self.engine.resume(rid)['request_id'],g['request_id'])
+        self.engine.submit_image(rid,g['request_id'],self.image)
+        self.assertEqual(self.engine.status(rid)['metrics']['generation_requests'],1)
+        a=self.engine.resume(rid);self.assertEqual(a['action'],'select_references')
+    def test_resume_reordered_targets_keeps_dispatched_target_identity(self):
+        self.base=BaseTransport(self.root,self.image)
+        self.base.records[0]['fields']['爆款图'].append({'file_token':'target_2','name':'other.png'})
+        rid,g=self.generation();self.engine.dispatch(rid,g['request_id'])
+        self.base.records[0]['fields']['爆款图'].reverse()
+        a=self.engine.resume(rid);self.assertEqual(a['request_id'],g['request_id'])
+        self.engine.submit_image(rid,g['request_id'],self.image)
+        review=self.engine.next(rid);self.assertEqual(review['candidate_alias'],'candidate_1')
+        self.submit(rid,review,'qc',self.review(review))
+        next_target=self.engine.next(rid);self.assertEqual(next_target['action'],'select_references')
+        self.assertEqual(next_target['target_image']['attachment_id'],'target_2')
+    def test_qc_unavailable_remains_same_candidate(self):
+        rid,g=self.generation();a=self.import_candidate(rid,g)
+        e=self.root/'error.json';e.write_text(json.dumps({'outcome':'unavailable','error':'model unavailable'}))
+        self.engine.report_error(rid,a['request_id'],e)
+        self.assertEqual(self.engine.next(rid)['action'],'stopped')
+        self.submit(rid,a,'qc',self.review(a))
+        self.assertEqual(self.engine.next(rid)['action'],'completed')
+    def test_invalid_infographic_draft_does_not_bypass_structure(self):
+        rid=self.start()['run_id'];a=self.engine.next(rid);d=self.selection(a,True);d['selected_reference_ids']=['source_bad']
+        result=self.submit(rid,a,'plan',d)
+        self.assertFalse(result['accepted'])
+        self.assertEqual(self.engine.next(rid)['action'],'select_references')
+
+    def test_real_cli_restarts_complete_without_ark_or_doubao(self):
+        import subprocess,sys
+        remote=self.root/'remote.json';remote.write_text(json.dumps({'outputs':[],'detail':'','status':['未开始']}))
+        fake=self.root/'lark-cli'
+        fake.write_text('''#!/usr/bin/env python3
+import json,os,pathlib,shutil,sys
+args=sys.argv[1:];command=args[1]
+p=pathlib.Path(os.environ['TEST_REMOTE']);state=json.loads(p.read_text())
+if command=='+url-resolve':print(json.dumps({'data':{'base_token':'app_exact','table_id':'tbl_exact','view_id':'vew_exact'}}))
+elif command=='+field-list':print(json.dumps({'data':{'items':[{'name':'原图','id':'fld_source','type':'attachment'},{'name':'爆款图','id':'fld_target','type':'attachment'},{'name':'输出图','id':'fld_output','type':'attachment'},{'name':'任务状态','id':'fld_status','type':'single_select','options':['未开始','成功','失败']},{'name':'处理明细','id':'fld_detail','type':'text'}],'has_more':False}}))
+elif command=='+record-list':
+ record={'record_id':'rec_1','fields':{'原图':[{'file_token':'source_1','name':'s.png'}],'爆款图':[{'file_token':'target_1','name':'t.png'}],'输出图':state['outputs'],'处理明细':state['detail'],'任务状态':state['status']}}
+ pathlib.Path(args[args.index('--output')+1]).write_text(json.dumps(record)+'\\n');print(json.dumps({'records_count':1,'has_more':False}))
+elif command=='+record-download-attachment':shutil.copyfile(os.environ['TEST_IMAGE'],args[args.index('--output')+1])
+elif command=='+record-upload-attachment':
+ entry={'file_token':'uploaded_1','name':pathlib.Path(args[args.index('--file')+1]).name};state['outputs'].append(entry);p.write_text(json.dumps(state));print(json.dumps(entry))
+elif command=='+record-batch-update':
+ data=json.loads(pathlib.Path(args[args.index('--json')+1][1:]).read_text())['update_records']['rec_1'];state['detail']=data.get('处理明细',state['detail']);state['status']=data.get('任务状态',state['status']);p.write_text(json.dumps(state));print(json.dumps({'ok':True}))
+elif command=='+record-get':print(json.dumps({'record':{'record_id':'rec_1','fields':{'输出图':state['outputs'],'处理明细':state['detail'],'任务状态':state['status']}}}))
+else:raise SystemExit(8)
+''')
+        fake.chmod(0o755)
+        env={k:v for k,v in os.environ.items() if not k.startswith('ARK_') and k!='OUTFIT_SWAP_DOUBAO_SCRIPT'}
+        env.update(OUTFIT_SWAP_LARK_CLI=str(fake),OUTFIT_SWAP_STATE_ROOT=str(self.root/'cli-state'),OUTFIT_SWAP_RUNS_ROOT=str(self.root/'cli-runs'),TEST_REMOTE=str(remote),TEST_IMAGE=str(self.image))
+        def cli(*args):
+            result=subprocess.run([sys.executable,'scripts/session_runner.py',*args],cwd=Path(__file__).resolve().parents[1],env=env,text=True,capture_output=True)
+            self.assertEqual(result.returncode,0,result.stderr)
+            return json.loads(result.stdout)
+        rid=cli('start',URL,'--host','codex','--planner','codex-session','--generator','codex-session','--reviewer','codex-session','--capabilities-file',str(self.capfile),'--record-limit','1')['run_id']
+        a=cli('next','--run-id',rid)
+        self.assertEqual(a['request_id'],cli('next','--run-id',rid)['request_id'])
+        resultfile=self.root/'cli-result.json';resultfile.write_text(json.dumps(self.selection(a)))
+        cli('submit-plan','--run-id',rid,'--request-id',a['request_id'],'--result-file',str(resultfile))
+        g=cli('resume','--run-id',rid);self.assertEqual(g['action'],'generate')
+        self.assertTrue(cli('dispatch','--run-id',rid,'--request-id',g['request_id'])['should_invoke'])
+        self.assertFalse(cli('dispatch','--run-id',rid,'--request-id',g['request_id'])['should_invoke'])
+        self.assertEqual(cli('resume','--run-id',rid)['action'],'awaiting_result')
+        cli('submit-image','--run-id',rid,'--request-id',g['request_id'],'--image',str(self.image))
+        a=cli('next','--run-id',rid);resultfile.write_text(json.dumps(self.review(a)))
+        cli('submit-qc','--run-id',rid,'--request-id',a['request_id'],'--result-file',str(resultfile))
+        self.assertEqual(cli('next','--run-id',rid)['succeeded'],1)
+        self.assertEqual(cli('resume','--run-id',rid)['action'],'completed')
+        self.assertEqual(len(json.loads(remote.read_text())['outputs']),1)
+
+    def test_malformed_json_uses_same_persisted_correction_budget(self):
+        rid,g=self.generation();a=self.import_candidate(rid,g)
+        path=self.root/'malformed.json';path.write_text('{bad JSON')
+        result=self.engine.submit('qc',rid,a['request_id'],path)
+        self.assertFalse(result['accepted'])
+        self.assertEqual(self.engine.next(rid)['request_id'],a['request_id'])
+        self.assertEqual(self.engine.status(rid)['metrics']['structural_corrections'],1)
+    def test_identical_accepted_results_are_idempotent_and_conflicts_rejected(self):
+        rid,g=self.generation();a=self.import_candidate(rid,g);d=self.review(a)
+        self.assertTrue(self.submit(rid,a,'qc',d)['accepted'])
+        self.assertTrue(self.submit(rid,a,'qc',d)['accepted'])
+        d['report']['scores']['garment_construction']=80
+        with self.assertRaises(ValueError):self.submit(rid,a,'qc',d)
+        self.assertEqual(self.engine.next(rid)['action'],'completed')
+    def test_host_capabilities_cannot_change_after_prepared_generation(self):
+        rid,g=self.generation()
+        index=self.engine._index(rid);index['capabilities']['generation']['backend_id']='openclaw.image_generate'
+        runner.write_json(self.engine._index_path(rid),index)
+        with self.assertRaisesRegex(ValueError,'backend|capabilit'):
+            self.engine.dispatch(rid,g['request_id'])
+    def test_legacy_materializer_cannot_claim_active_session(self):
+        rid,g=self.generation();self.engine.dispatch(rid,g['request_id'])
+        directory=self.root/'runs'/'legacy';directory.mkdir()
+        legacy=runner.materialization.ProductionTableAdapter(run_id='legacy',run_dir=directory,runs_root=self.root/'runs',state_root=self.root/'state',base_service=self.base,ark_client=None)
+        with self.assertRaisesRegex(ValueError,'owned|active'):
+            legacy._materialize(runner.TableScope('app_exact','tbl_exact','vew_exact'),_table_schema(),self.base.records[0],retry_failed=False,base=self.base)
+
+    def test_record_worker_explicit_pending_does_not_become_bad_artifact(self):
+        from scripts import run_record
+        from types import SimpleNamespace
+        self.assertTrue(hasattr(run_record,'PendingAction'),'explicit pending result missing')
+        rid,g=self.generation();entry=self.engine._index(rid)['queue'][0]
+        context=run_record.RecordContext(Path(entry['task_dir']),'rec_1',(0,))
+        pending=run_record.PendingAction({'action':'awaiting_result','request_id':'host-call'})
+        generator=SimpleNamespace(model='legacy-model',generate=lambda request:pending)
+        events=SimpleNamespace(append=lambda *args,**kwargs:None)
+        services=run_record.RecordServices(generator,object(),object(),events,threading.Event(),runner.now)
+        state=task_state.load_state(entry['state_file']);plan=runner.prompt_builder.deserialize_plan(state['targets']['target_1']['target_plan'])
+        # Remove the prepared session request for this focused legacy adapter test.
+        with task_state.state_transaction(entry['state_file']) as state:
+            state['targets']['target_1']['session']=task_state._session_template()
+        result=run_record._start_generation(context,Path(entry['state_file']),0,plan,services)
+        self.assertIs(result,pending)
+        state=task_state.load_state(entry['state_file'])
+        self.assertEqual(state['targets']['target_1']['status'],'running')
+        self.assertEqual(state['targets']['target_1']['attempts'],1)
+    def test_generation_preparation_precedes_attempt_and_planner_is_independent(self):
+        from scripts import run_record
+        from types import SimpleNamespace
+        self.assertTrue(hasattr(run_record,'PendingAction'),'explicit pending result missing')
+        rid,g=self.generation();entry=self.engine._index(rid)['queue'][0]
+        context=run_record.RecordContext(Path(entry['task_dir']),'rec_1',(0,))
+        pending=run_record.PendingAction({'action':'generate','request_id':g['request_id']})
+        generator=SimpleNamespace(model='legacy-model',prepare=lambda **kwargs:pending,generate=lambda request:self.fail('must wait before invoke'))
+        events=SimpleNamespace(append=lambda *args,**kwargs:None)
+        services=run_record.RecordServices(generator,object(),object(),events,threading.Event(),runner.now,planner=SimpleNamespace(plan_target=lambda *args:pending))
+        state=task_state.load_state(entry['state_file']);plan=runner.prompt_builder.deserialize_plan(state['targets']['target_1']['target_plan'])
+        result=run_record._start_generation(context,Path(entry['state_file']),0,plan,services)
+        self.assertIs(result,pending)
+        self.assertEqual(task_state.load_state(entry['state_file'])['targets']['target_1']['attempts'],0)
+        with task_state.state_transaction(entry['state_file']) as state:state['targets']['target_1']['target_plan']=None
+        self.assertIs(run_record._resolve_target_plan(context,Path(entry['state_file']),0,services),pending)
+    def test_planner_side_effects_are_not_overwritten_by_stale_state(self):
+        from scripts import run_record
+        from types import SimpleNamespace
+        self.assertTrue(hasattr(run_record.RecordServices,'planner'),'independent planner missing')
+        rid,g=self.generation();entry=self.engine._index(rid)['queue'][0]
+        context=run_record.RecordContext(Path(entry['task_dir']),'rec_1',(0,))
+        plan=runner.prompt_builder.deserialize_plan(task_state.load_state(entry['state_file'])['targets']['target_1']['target_plan'])
+        with task_state.state_transaction(entry['state_file']) as state:
+            state['targets']['target_1']['target_plan']=None
+        def planner(*args):
+            with task_state.state_transaction(entry['state_file']) as state:
+                state['targets']['target_1']['session']['planning_source']='planner-checkpoint'
+            return plan
+        services=run_record.RecordServices(object(),object(),object(),SimpleNamespace(append=lambda *args,**kwargs:None),threading.Event(),runner.now,planner=SimpleNamespace(plan_target=planner))
+        run_record._resolve_target_plan(context,Path(entry['state_file']),0,services)
+        self.assertEqual(task_state.load_state(entry['state_file'])['targets']['target_1']['session']['planning_source'],'planner-checkpoint')
+
+    def test_two_preflighted_runs_claim_only_one_writer_on_first_next(self):
+        first=self.start()['run_id'];second=self.start()['run_id']
+        a=self.engine.next(first)
+        with self.assertRaisesRegex(ValueError,'owned|another|active'):self.engine.next(second)
+        self.assertEqual(self.engine.next(first)['request_id'],a['request_id'])
+    def test_review_submission_rechecks_actual_candidate_bytes(self):
+        rid,g=self.generation();a=self.import_candidate(rid,g)
+        _write_png(Path(a['candidate']),width=75)
+        result=self.submit(rid,a,'qc',self.review(a))
+        self.assertFalse(result['accepted'])
+        self.assertEqual(self.engine.status(rid)['metrics']['generation_requests'],1)
+    def test_provenance_checks_actual_runtime_with_unknown_visual_model_id(self):
+        caps=copy.deepcopy(CAPS);caps['visual_model']={'provider':'openai','model':None,'runtime':'codex','provenance':'host runtime metadata, model unavailable'}
+        self.capfile.write_text(json.dumps(caps))
+        self.assertEqual(self.start()['selected'],1)
+
+    def test_low_confidence_reread_can_reach_reliable_acceptance(self):
+        rid,g=self.generation();a=self.import_candidate(rid,g)
+        self.submit(rid,a,'qc',self.review(a,confidence=.4))
+        b=self.engine.next(rid);self.submit(rid,b,'qc',self.review(b,confidence=.95))
+        self.assertEqual(self.engine.next(rid)['action'],'completed')
+        self.assertEqual(self.engine.status(rid)['metrics']['generation_requests'],1)
+    def test_concurrent_dispatch_claims_one_attempt(self):
+        from concurrent.futures import ThreadPoolExecutor
+        rid,g=self.generation()
+        with ThreadPoolExecutor(2) as executor:
+            claims=list(executor.map(lambda _:self.engine.dispatch(rid,g['request_id']),range(2)))
+        self.assertEqual(sum(c['should_invoke'] for c in claims),1)
+        self.assertEqual(self.engine.status(rid)['metrics']['generation_requests'],1)
+
+    def test_active_session_owns_table_even_when_second_run_selects_other_record(self):
+        rid,g=self.generation();self.engine.dispatch(rid,g['request_id'])
+        self.base.records[0]['record_id']='rec_2'
+        with self.assertRaisesRegex(ValueError,'owned|another|active|table'):
+            self.start()
+    def test_direct_legacy_generation_cannot_bypass_prepared_session_dispatch(self):
+        rid,g=self.generation();entry=self.engine._index(rid)['queue'][0]
+        with task_state.state_transaction(entry['state_file']) as state:
+            with self.assertRaisesRegex(ValueError,'dispatch|session'):
+                task_state.begin_attempt(state,target_token='target_1',classification='front',reference_tokens=['source_1'],prompt='legacy direct call',model='legacy-model',updated_at=runner.now())
+        self.assertEqual(self.engine.status(rid)['metrics']['generation_requests'],0)
+
+    def test_unknown_generation_retains_host_task_for_supported_query(self):
+        caps=copy.deepcopy(CAPS);caps['generation']['supports_query']=True;self.capfile.write_text(json.dumps(caps))
+        rid,g=self.generation();self.engine.dispatch(rid,g['request_id'])
+        p=self.root/'job.json';p.write_text(json.dumps({'outcome':'unknown','error':'host job is still pending','host_task_id':'job-123'}))
+        self.engine.report_error(rid,g['request_id'],p)
+        a=self.engine.next(rid)
+        self.assertEqual(a['host_task_id'],'job-123')
+        self.assertEqual(a['recovery'],'query_original_host_task')
+        self.assertEqual(a['action'],'awaiting_result')
+        self.assertEqual(self.engine.status(rid)['metrics']['generation_requests'],1)
+
+    def test_comparison_pending_escapes_legacy_broad_exception_handling(self):
+        from scripts import run_record
+        from types import SimpleNamespace
+        directory=self.root/'legacy-comparison';generated=directory/'generated_images';generated.mkdir(parents=True)
+        context=run_record.RecordContext(directory,'rec_1',(0,));path=directory/'manifest.json'
+        state=task_state.new_state(record_id='rec_1',run_id='legacy',source_tokens=['source_1'],target_tokens=['target_1'],started_at=runner.now())
+        plan=runner.prompt_builder.TargetPlan('front',(runner.prompt_builder.SelectedReference('source_1','model'),),runner.prompt_builder.GarmentFacts((),()),None)
+        task_state.record_target_plan(state,0,json.loads(runner.prompt_builder.serialize_plan(plan)))
+        for ordinal in (1,2,3):
+            task_state.begin_attempt(state,target_token='target_1',classification='front',reference_tokens=['source_1'],prompt='prompt',model='legacy-model',updated_at=runner.now())
+            h=state['targets']['target_1']['attempt_history'][-1];candidate=generated/h['artifact_name'];_write_png(candidate,width=64+ordinal)
+            report=runner.vision_qc.parse_report(json.dumps(qc(h['artifact_name'],score=70)),infographic=False)
+            task_state.record_qc_report(state,0,run_record._report_payload(h,runner.sha(candidate),report))
+            if ordinal<3:task_state.record_failure(state,target_token='target_1',error='QC rejected',updated_at=runner.now())
+        task_state.save_state(path,state)
+        pending=run_record.PendingAction({'action':'compare_candidates','request_id':'compare-host'})
+        stop=threading.Event();services=run_record.RecordServices(object(),SimpleNamespace(compare=lambda req:pending),object(),SimpleNamespace(append=lambda *args,**kwargs:None),stop,runner.now)
+        result=run_record._select_after_third_attempt(context,path,0,plan,services)
+        self.assertIs(result,pending)
+        self.assertFalse(stop.is_set())
+        self.assertEqual(task_state.load_state(path)['targets']['target_1']['status'],'running')

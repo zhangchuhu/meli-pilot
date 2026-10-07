@@ -1039,6 +1039,23 @@ class ProductionTableAdapter:
                      or isinstance(record_limit, bool) or record_limit <= 0)):
             raise PreflightError("record limit must be a positive integer")
         selected_status = "失败" if retry_failed else "未开始"
+        selected_records = [record for record in self._view_records(
+            scope, schema, retry_failed=retry_failed, base=base,
+        ) if record['fields']['任务状态'] == [selected_status]]
+        materialization_queue = (
+            selected_records if record_limit is None
+            else selected_records[:record_limit]
+        )
+        return tuple(
+            self._materialize(
+                scope, schema, record, retry_failed=retry_failed, base=base,
+            )
+            for record in materialization_queue
+        )
+
+    def _view_records(self, scope: TableScope, schema: TableSchema, *,
+                      retry_failed: bool, base: object) -> list[dict[str, Any]]:
+        """Read and validate the whole exact view before materialization."""
         offset = 0
         selected_records: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
@@ -1073,28 +1090,21 @@ class ProductionTableAdapter:
                 _attachments(fields.get("原图"))
                 _attachments(fields.get("爆款图"))
                 _outputs(fields.get("输出图"))
-                if status == [selected_status]:
-                    selected_records.append(record)
+                selected_records.append(record)
             if not page.has_more:
                 break
             if page.records_count <= 0:
                 raise PreflightError("Base record pagination did not advance")
             offset += page.records_count
-        materialization_queue = (
-            selected_records if record_limit is None
-            else selected_records[:record_limit]
-        )
-        return tuple(
-            self._materialize(
-                scope, schema, record, retry_failed=retry_failed, base=base,
-            )
-            for record in materialization_queue
-        )
+        return selected_records
 
     def _materialize(
             self, scope: TableScope, schema: TableSchema, record: dict[str, Any], *,
             retry_failed: bool, base: object,
     ) -> RecordContext:
+        task_state.assert_table_session_owner(
+            self._state_root, scope.app_token, scope.table_id, self._run_id,
+        )
         record_id = record.get("record_id")
         fields = record.get("fields")
         if (not isinstance(record_id, str) or _SAFE_ID.fullmatch(record_id) is None
@@ -1118,6 +1128,8 @@ class ProductionTableAdapter:
         started = _now()
         source_tokens = [item["file_token"] for item in sources]
         target_tokens = [item["file_token"] for item in targets]
+        if state_path.exists():
+            task_state.assert_session_owner(task_state.load_state(manifest), self._run_id)
         if not state_path.exists():
             state = (
                 task_state.new_state(

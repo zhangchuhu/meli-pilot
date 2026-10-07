@@ -28,6 +28,12 @@ class RecordWorkerError(RuntimeError):
     """Raised when the injected record boundary is incomplete or inconsistent."""
 
 
+@dataclass(frozen=True)
+class PendingAction:
+    """Explicit external wait; it never represents an unusable candidate."""
+    action: dict[str, Any]
+
+
 class PlanningStopped(RuntimeError):
     """Raised when external target planning stops before a plan is available."""
 
@@ -52,6 +58,7 @@ class RecordServices:
     stop_signal: object
     clock: Callable[[], str] = _utc_now
     qc_mode: str = "automatic"
+    planner: object | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +66,7 @@ class RecordResult:
     record_id: str
     status: str
     accepted_targets: int
+    pending_action: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -151,9 +159,13 @@ def run_record(context: RecordContext, services: RecordServices) -> RecordResult
             )
         except Exception:
             return _planning_failure(context, state_file, services)
+        if isinstance(plans[active_index], PendingAction):
+            return RecordResult(context.record_id, "stopped", _accepted_count(state, context.target_indices), plans[active_index].action)
         status = _process_active_candidate(
             context, state_file, active_index, plans[active_index], services,
         )
+        if isinstance(status, PendingAction):
+            return RecordResult(context.record_id, "stopped", _accepted_count(task_state.load_state(state_file), context.target_indices), status.action)
         if status in {"failed", "stopped"}:
             return _finish_result(
                 context, task_state.load_state(state_file), services, status,
@@ -190,6 +202,8 @@ def run_record(context: RecordContext, services: RecordServices) -> RecordResult
                     )
                 except Exception:
                     return _planning_failure(context, state_file, services)
+            if isinstance(plans[target_index], PendingAction):
+                return RecordResult(context.record_id, "stopped", _accepted_count(state, context.target_indices), plans[target_index].action)
             if target["status"] == "running":
                 status = _process_active_candidate(
                     context, state_file, target_index, plans[target_index], services,
@@ -200,6 +214,8 @@ def run_record(context: RecordContext, services: RecordServices) -> RecordResult
                 )
             else:  # validated state makes this defensive only.
                 raise RecordWorkerError("target has an unsupported durable status")
+            if isinstance(status, PendingAction):
+                return RecordResult(context.record_id, "stopped", _accepted_count(task_state.load_state(state_file), context.target_indices), status.action)
             if status in {"failed", "stopped"}:
                 return _finish_result(
                     context, task_state.load_state(state_file), services, status,
@@ -272,15 +288,20 @@ def _resolve_target_plan(
             state["targets"][target_token]["target_plan"] = canonical
             task_state.save_state(state_file, state)
     else:
-        planner = getattr(services.generator, "plan_target", None)
+        planner = getattr(services.planner or services.generator, "plan_target", None)
         if not callable(planner):
             raise RecordWorkerError("generator has no target-plan boundary")
         plan = planner(context, target_index, target_token)
+        if isinstance(plan, PendingAction):
+            return plan
         if not isinstance(plan, prompt_builder.TargetPlan):
             raise RecordWorkerError("target planner returned an invalid plan")
         serialized = json.loads(prompt_builder.serialize_plan(plan))
-        task_state.record_target_plan(state, target_index, serialized)
-        task_state.save_state(state_file, state)
+        with task_state.state_transaction(state_file) as current:
+            if current["target_tokens"][target_index] != target_token:
+                raise RecordWorkerError("target identity changed while planning")
+            task_state.record_target_plan(current, target_index, serialized)
+        state = task_state.load_state(state_file)
     _event(
         services, "target_started", record_id=context.record_id,
         target_id=target_token, run_id=state["run_id"], status="running",
@@ -390,6 +411,11 @@ def _start_generation(
     prompt = _prompt_for_attempt(
         context, state, target_index, plan, services,
     )
+    prepare = getattr(services.generator, "prepare", None)
+    if callable(prepare):
+        prepared = prepare(context=context, target_index=target_index, target_token=token, plan=plan, attempt=next_attempt, prompt=prompt)
+        if isinstance(prepared, PendingAction):
+            return prepared
     model = getattr(services.generator, "model", None)
     if not isinstance(model, str) or not model:
         raise RecordWorkerError("generator model identity is missing")
@@ -434,7 +460,10 @@ def _start_generation(
     if not callable(generator):
         raise RecordWorkerError("generator has no paid-call boundary")
     try:
-        returned = Path(generator(request)).resolve()
+        value = generator(request)
+        if isinstance(value, PendingAction):
+            return value
+        returned = Path(value).resolve()
         if returned != candidate.resolve():
             raise RecordWorkerError("generator returned the wrong attempt artifact")
         digest = _validate_candidate(candidate, active, confirmed_target)
@@ -467,6 +496,11 @@ def _process_active_candidate(
     target = state["targets"][token]
     if target["status"] != "running" or state["current_target"] != token:
         raise RecordWorkerError("target has no active artifact checkpoint")
+    request_id = target['session']['external_request']
+    if request_id is not None:
+        external = next(r for r in target['session']['requests'] if r['request_id'] == request_id)
+        if external['kind'] == 'generate_candidate' and external['status'] in ('dispatched', 'unknown'):
+            return PendingAction({'action': 'awaiting_result', 'request_id': request_id, 'do_not_generate': True})
     active = target["attempt_history"][-1]
     candidate = _artifact_path(context, active, services)
     try:
@@ -515,6 +549,8 @@ def _apply_candidate_qc(
             context, state_file, target_index, plan, active, candidate, digest,
             services,
         )
+        if isinstance(report, PendingAction):
+            return report
         if report is None:
             return "stopped"
     else:
@@ -646,6 +682,8 @@ def _request_qc(
         return None
     try:
         value = reviewer(request)
+        if isinstance(value, PendingAction):
+            return value
         report = value.report if isinstance(value, QCReviewResult) else value
         if (not isinstance(report, vision_qc.QCReport)
                 or report.candidate != history["artifact_name"]):
@@ -776,6 +814,8 @@ def _select_after_third_attempt(
                 context, state_file, target_index, plan, history, candidate,
                 digest, services,
             )
+            if isinstance(report, PendingAction):
+                return report
             if report is None:
                 return "stopped"
             state = task_state.load_state(state_file)
@@ -801,6 +841,8 @@ def _select_after_third_attempt(
                 context, target_index, token, alias_paths, aliases,
                 tuple(digests[report.candidate] for report in reports), plan,
             ))
+            if isinstance(comparison, PendingAction):
+                return comparison
             if not isinstance(comparison, vision_qc.ComparativeReport):
                 raise RecordWorkerError("comparative QC returned an invalid report")
         except Exception:
