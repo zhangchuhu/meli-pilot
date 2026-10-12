@@ -6,7 +6,7 @@ Review garment construction/silhouette, color/material, details, and preservatio
 
 ## Complete strict reports
 
-Use the complete [ordinary QC envelope](examples/qc-ordinary.json) or [infographic QC envelope](examples/qc-infographic.json); both include every inner report field and execute with the real validators. The outer fields are exactly `schema_version`, `request_id`, `candidate_sha256`, `plan_digest`, `input_digest`, `review_round`, `report`. Bind every value to the current action; candidate identity is its stable `candidate_alias`. `report` is a full object, never a schematic string. For ordinary targets all six exactness fields are null; infographic reports require booleans and explicit added/missing text arrays.
+Prefer the [compact v2 QC envelope](session-performance.md), which retains every applicable visual judgment while code supplies identities and ordinary-only null fields. Full v1 remains supported: use the complete [ordinary QC envelope](examples/qc-ordinary.json) or [infographic QC envelope](examples/qc-infographic.json); both include every inner report field and execute with the real validators. The outer fields are exactly `schema_version`, `request_id`, `candidate_sha256`, `plan_digest`, `input_digest`, `review_round`, `report`. Bind every value to the current action; candidate identity is its stable `candidate_alias`. `report` is a full object, never a schematic string. For ordinary targets all six exactness fields are null; infographic reports require booleans and explicit added/missing text arrays.
 
 Complete ordinary example (synthetic identities/scores for schema execution only):
 

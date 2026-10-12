@@ -1144,6 +1144,46 @@ def reconcile_error(
     return state
 
 
+def retry_exhausted_target(state: dict, *, target_token: str, expected_cycle: int, updated_at: str) -> dict:
+    """Explicit user-authorized retry of one exhausted, non-finalized target.
+
+    Supersedes only pending visual review, never an unresolved generation.
+    The expected cycle makes replays safe. Other targets stay byte-for-byte equal.
+    """
+    _validate_state(state)
+    target = _require_target(state, target_token)
+    if target['session']['cycle'] == expected_cycle + 1:
+        return state
+    if target['session']['cycle'] != expected_cycle:
+        raise TaskStateError('retry cycle mismatch')
+    if _unresolved_generation_targets(state):
+        raise TaskStateError('cannot retry while generation is unresolved')
+    if (target['attempts'] != MAX_ATTEMPTS or target['status'] in ('success', 'accepted-local')
+            or state['current_target'] not in (None, target_token) or state['record_error']):
+        raise TaskStateError('retry requires one exhausted non-finalized target')
+    for token, other in state['targets'].items():
+        if token != target_token and other['session']['external_request']:
+            raise TaskStateError('another target has an active request')
+    candidate = copy.deepcopy(state)
+    old = candidate['targets'][target_token]
+    replacement = _target_template(updated_at)
+    replacement['attempt_history'] = old['attempt_history']
+    for entry in replacement['attempt_history']:
+        if entry['outcome'] == 'running':
+            entry.update(outcome='interrupted', finished_at=updated_at,
+                         error='Explicit user-authorized new cycle; candidate retained without acceptance')
+    replacement['stale_output_tokens'] = old['stale_output_tokens']
+    replacement['qc_reports'] = old['qc_reports']
+    replacement['selection_reason_history'] = old['selection_reason_history']
+    if old['selection_reason'] is not None:
+        replacement['selection_reason_history'].append(old['selection_reason'])
+    replacement['session'] = _next_session_cycle(old['session'])
+    candidate['targets'][target_token] = replacement
+    candidate['current_target'] = None
+    _commit_transition(state, candidate)
+    return state
+
+
 def prepare_retry(state: dict[str, Any], *, updated_at: str) -> dict[str, Any]:
     """Reset failed work without discarding successes or pending uploads."""
     _validate_state(state)
@@ -1206,9 +1246,22 @@ def begin_attempt(state: dict[str, Any], *, target_token: str, classification: s
     if classification not in CLASSIFICATIONS:
         raise TaskStateError(f"unknown classification: {classification!r}")
     references = _token_iterable(reference_tokens, "reference_tokens")
+    history = _current_cycle_history(target) if target['attempts'] else []
+    capacity_replan = False
+    if history and capabilities is not None and active_request is not None:
+        previous = history[-1].get('capabilities')
+        current = capabilities.to_dict()
+        prior_calls = [r for r in target['session']['requests']
+                       if r['kind']=='generate_candidate' and r['cycle']==target['session']['cycle']
+                       and r['request_id']!=active_request]
+        capacity_replan = bool(previous and current['max_input_images'] is not None
+            and (previous['max_input_images'] is None or current['max_input_images']<previous['max_input_images'])
+            and {k:v for k,v in previous.items() if k!='max_input_images'}=={k:v for k,v in current.items() if k!='max_input_images'}
+            and prior_calls and all(r['status']=='resolved' and r['result'].get('outcome')=='failed' for r in prior_calls)
+            and target['target_plan'] is not None
+            and [r['token'] for r in target['target_plan'].get('selected_references',[])]==references)
     if (target["attempts"] > 0
-            and references
-            != _current_cycle_history(target)[0]["reference_tokens"]):
+            and references != history[-1]["reference_tokens"] and not capacity_replan):
         raise TaskStateError(
             "reference_tokens must preserve current attempt cycle order",
         )
@@ -2172,7 +2225,7 @@ def record_external_error(state: dict, *, target_token: str, request_id: str, er
 
 
 def mark_external_unknown(state: dict, *, target_token: str, request_id: str, updated_at: str) -> dict:
-    """Conservatively block automatic retry when a dispatched generation outcome is unknown."""
+    """Record an uncertain service result for same-attempt transport recovery."""
     _validate_state(state)
     _, request = _request(state, target_token, request_id)
     if request['kind'] != 'generate_candidate' or request['status'] not in ('dispatched', 'unknown'):
@@ -2183,8 +2236,9 @@ def mark_external_unknown(state: dict, *, target_token: str, request_id: str, up
     candidate = copy.deepcopy(state)
     target, request = _request(candidate, target_token, request_id)
     request['status'] = 'unknown'
+    if request['unknown_at'] is None:
+        target['session']['metrics']['generation_unknown'] += 1
     request['unknown_at'] = updated_at
-    target['session']['metrics']['generation_unknown'] += 1
     _commit_transition(state, candidate)
     return copy.deepcopy(request)
 
@@ -2265,7 +2319,7 @@ def assert_session_owner(state: dict, run_id: str) -> None:
         raise TaskStateError('canonical record is owned by another active session run')
 
 
-def assert_table_session_owner(state_root: str | Path, base_token: str, table_id: str, run_id: str, *, reject_legacy: bool = False) -> None:
+def assert_table_session_owner(state_root: str | Path, base_token: str, table_id: str, run_id: str, *, reject_legacy: bool = False, legacy_record_ids=None) -> None:
     """An unfinished canonical session owns the entire table across commands.
 
     The checkpoints carry ownership; no permanent table lock is held. Legacy
@@ -2276,7 +2330,8 @@ def assert_table_session_owner(state_root: str | Path, base_token: str, table_id
     for path in directory.glob('*.json'):
         state = load_state(path)
         assert_session_owner(state, run_id)
-        if reject_legacy and state['current_target'] is not None and state['run_id'] != run_id:
+        if (reject_legacy and state['current_target'] is not None and state['run_id'] != run_id
+                and (legacy_record_ids is None or state['record_id'] in legacy_record_ids)):
             raise TaskStateError('table is owned by another active legacy record run')
 
 
@@ -2370,7 +2425,7 @@ def _paid_checkpoint_requires_recovery(states: list[dict], receipt: dict, new_ki
 
 
 def claim_table_run(state_root: str | Path, base_token: str, table_id: str,
-                    run_id: str, kind: str, *, runs_root: str | Path) -> None:
+                    run_id: str, kind: str, *, runs_root: str | Path, legacy_record_ids=None) -> None:
     """Claim before preflight writes/planning; hold flock only for this change."""
     if kind not in ('legacy', 'session'):
         raise TaskStateError('invalid table ownership kind')
@@ -2391,10 +2446,15 @@ def claim_table_run(state_root: str | Path, base_token: str, table_id: str,
                 raise TaskStateError('table is owned by another active session claim')
             if receipt['phase'] != 'checkpointed' and _claim_process_alive(receipt):
                 raise TaskStateError('table is owned by another active process claim')
-            if _paid_checkpoint_requires_recovery(states, receipt, kind):
+            # A crashed session preflight must not attach unrelated pre-receipt
+            # legacy obligations to its newly created initializing receipt.
+            recovery_states = states
+            if receipt['kind'] == 'session' and receipt['phase'] == 'initializing':
+                recovery_states = [s for s in states if s['run_id'] == receipt['run_id']]
+            if _paid_checkpoint_requires_recovery(recovery_states, receipt, kind):
                 raise TaskStateError('dead table owner has a paid checkpoint requiring original result recovery or confirmed failure')
         assert_table_session_owner(state_root, base_token, table_id, run_id,
-                                   reject_legacy=(kind == 'session'))
+                                   reject_legacy=(kind == 'session'), legacy_record_ids=legacy_record_ids)
         _atomic_write(path, {'schema_version': 1, 'run_id': run_id, 'kind': kind,
                             'pid': os.getpid(), 'process_identity': _PROCESS_CLAIM_IDENTITY,
                             'phase': 'initializing' if kind == 'session' else 'active',

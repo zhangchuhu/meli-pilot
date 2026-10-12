@@ -45,6 +45,7 @@ RUNTIME_SCRIPTS = (
 INTERNAL_RUNTIME_SCRIPTS = (
     "scripts/generation_capabilities.py", "scripts/garment_facts.py",
     "scripts/session_protocol.py", "scripts/session_runner.py", "scripts/pipeline_steps.py",
+    "scripts/session_performance.py",
 )
 RUNTIME_SCRIPTS += INTERNAL_RUNTIME_SCRIPTS
 FFMPEG_MISSING = not shutil.which("ffmpeg") or not shutil.which("ffprobe")

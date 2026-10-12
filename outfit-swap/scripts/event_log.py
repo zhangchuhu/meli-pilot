@@ -16,7 +16,7 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 EVENT_NAMES = frozenset({
-    "table_started", "table_finished",
+    "table_started", "table_finished", "session_span_started", "session_span_finished",
     "record_started", "record_finished",
     "target_started", "target_finished",
     "generation_started", "generation_finished",
@@ -33,7 +33,7 @@ EVENT_NAMES = frozenset({
     "retry_decided", "third_attempt_selected", "stop_observed",
 })
 FIELD_NAMES = frozenset({
-    "table_id", "record_id", "target_id", "run_id", "attempt", "duration_ms",
+    "table_id", "record_id", "target_id", "run_id", "request_id", "attempt", "duration_ms",
     "status", "defect", "score", "scores", "candidate_digest", "concurrency",
     "error_category", "reference_count", "input_bytes", "phase", "ark_request_count",
 })
@@ -51,7 +51,7 @@ ERROR_CATEGORIES = frozenset({
     "generation", "qc", "lark", "invalid-artifact", "preflight", "stopped",
 })
 PHASES = frozenset({
-    "download", "classification", "reference_selection", "generation", "qc",
+    "download", "classification", "reference_selection", "generation", "qc", "scope_read", "prepare", "import", "submit", "terminal_write",
     "finalize", "upload", "detail_update", "readback", "lark_read", "lark_write",
 })
 SCORE_NAMES = frozenset({
@@ -265,7 +265,7 @@ def _validated_event(value: Mapping[str, Any]) -> dict[str, Any]:
     if event.get("event") not in EVENT_NAMES:
         raise EventLogError("event name is not allowed")
     _timestamp(event["timestamp_ms"])
-    for field in ("table_id", "record_id", "target_id", "run_id"):
+    for field in ("table_id", "record_id", "target_id", "run_id", "request_id"):
         if field in event and (not isinstance(event[field], str) or _ID.fullmatch(event[field]) is None):
             raise EventLogError(f"{field} is invalid")
     if "attempt" in event:

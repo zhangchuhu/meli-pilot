@@ -100,6 +100,63 @@ class SessionRunnerTest(unittest.TestCase):
         g=self.engine.next(run_id)
         self.assertEqual(g['action'], 'generate')
         return run_id,g
+
+    def test_explicit_target_retry_preserves_history_and_replay(self):
+        rid,a=self.failed_third_comparison()
+        index=self.engine._index(rid); entry=index['queue'][0]
+        before=task_state.load_state(entry['state_file'])
+        old=before['targets']['target_1']
+        self.engine.retry_target(rid,'rec_1','target_001',old['session']['cycle'])
+        after=task_state.load_state(entry['state_file'])
+        new=after['targets']['target_1']
+        self.assertEqual(new['attempts'],0)
+        self.assertEqual(new['attempt_history'],old['attempt_history'])
+        self.assertEqual(new['session']['metrics'],old['session']['metrics'])
+        self.assertEqual(new['qc_reports'],old['qc_reports'])
+        self.assertIsNone(new['target_plan'])
+        self.assertEqual(new['session']['requests'][-1]['status'],'stale')
+        self.engine.retry_target(rid,'rec_1','target_001',old['session']['cycle'])
+        self.assertEqual(task_state.load_state(entry['state_file']),after)
+        action=self.engine.next(rid)
+        self.assertEqual(action['action'],'select_references')
+        self.submit(rid,action,'plan',self.selection(action))
+        g=self.engine.next(rid)
+        self.assertEqual(g['attempt'],1)
+        d=self.engine.dispatch(rid,g['request_id'])
+        self.assertTrue(d['should_invoke'])
+        self.assertIn('Image 1 is the ONLY edit target',d['invocation']['prompt'])
+        final=task_state.load_state(entry['state_file'])['targets']['target_1']
+        self.assertEqual(final['attempt_history'][-1]['artifact_ordinal'],4)
+
+    def test_target_retry_cannot_reset_unknown_generation(self):
+        rid,g=self.generation()
+        self.engine.dispatch(rid,g['request_id'])
+        entry=self.engine._index(rid)['queue'][0]
+        before=task_state.load_state(entry['state_file'])
+        with self.assertRaisesRegex(ValueError,'generation is unresolved'):
+            self.engine.retry_target(rid,'rec_1','target_001',1)
+        self.assertEqual(task_state.load_state(entry['state_file']),before)
+
+    def test_target_retry_retains_imported_third_candidate(self):
+        rid,g=self.generation()
+        for _ in (1,2):
+            a=self.import_candidate(rid,g)
+            self.submit(rid,a,'qc',self.review(a,score=70))
+            g=self.engine.next(rid)
+        a=self.import_candidate(rid,g)
+        self.assertEqual(a['action'],'compare_candidates')
+        entry=self.engine._index(rid)['queue'][0]
+        before=task_state.load_state(entry['state_file'])
+        self.engine.retry_target(rid,'rec_1','target_001',1)
+        after=task_state.load_state(entry['state_file'])
+        self.assertIsNone(after['current_target'])
+        self.assertEqual(after['targets']['target_1']['attempt_history'][-1]['outcome'],'interrupted')
+        for candidate in a['candidates']:
+            self.assertEqual(runner.sha(candidate['path']),candidate['sha256'])
+        old=before['targets']['target_1']['session']['requests']
+        new=after['targets']['target_1']['session']['requests']
+        for left,right in zip(old,new):
+            if left['kind']=='generate_candidate':self.assertEqual(left,right)
     def import_candidate(self, run_id,g):
         self.engine.dispatch(run_id,g['request_id'])
         self.engine.submit_image(run_id,g['request_id'],self.image)
@@ -515,6 +572,50 @@ class SessionRunnerTest(unittest.TestCase):
         self.assertEqual(self.engine.resume(rid)['request_id'],g['request_id'])
         self.assertEqual(self.engine.status(rid)['metrics']['generation_requests'],1)
         self.assertEqual(self.engine.status(rid)['metrics']['generation_unknown'],1)
+    def test_service_retry_repeats_without_spending_quality_budget(self):
+        rid,g=self.generation(); request_id=g['request_id']
+        self.engine.dispatch(rid,request_id)
+        for i in range(5):
+            e=self.root/'service-error.json'
+            e.write_text(json.dumps({'outcome':'unknown','error':'connection failed'}))
+            self.engine.report_error(rid,request_id,e)
+            action=self.engine.next(rid)
+            self.assertEqual(action['action'],'retry_generation_service')
+            claim=self.engine.retry_service(rid,request_id,action['expected_unknown_at'])
+            self.assertTrue(claim['should_invoke'])
+            self.assertFalse(self.engine.retry_service(rid,request_id,action['expected_unknown_at'])['should_invoke'])
+        self.assertEqual(self.engine.status(rid)['metrics']['generation_requests'],1)
+        self.assertEqual(self.engine.status(rid)['metrics']['service_retry_claims'],5)
+        entry=self.engine._index(rid)['queue'][0]
+        self.assertEqual(task_state.load_state(entry['state_file'])['targets']['target_1']['attempts'],1)
+        self.engine.submit_image(rid,request_id,self.image)
+        self.assertEqual(self.engine.next(rid)['action'],'review_candidate')
+        self.assertFalse(self.engine.retry_service(rid,request_id,action['expected_unknown_at'])['should_invoke'])
+
+    def test_service_retry_claim_is_atomic_and_cli_exposed(self):
+        from concurrent.futures import ThreadPoolExecutor
+        rid,g=self.generation(); request_id=g['request_id']
+        self.engine.dispatch(rid,request_id)
+        e=self.root/'service-error.json';e.write_text(json.dumps({'outcome':'retryable','error':'503'}))
+        self.engine.report_error(rid,request_id,e)
+        a=self.engine.next(rid)
+        args=runner.parser().parse_args(['retry-service','--run-id',rid,'--request-id',request_id,'--expected-unknown-at',a['expected_unknown_at']])
+        self.assertEqual(args.command,'retry-service')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claims=list(pool.map(lambda _:self.engine.retry_service(rid,request_id,a['expected_unknown_at']),range(2)))
+        self.assertEqual(sum(c['should_invoke'] for c in claims),1)
+        self.engine.report_error(rid,request_id,e)
+        self.assertFalse(self.engine.retry_service(rid,request_id,a['expected_unknown_at'])['should_invoke'])
+
+    def test_service_retry_does_not_retry_missing_tool(self):
+        rid,g=self.generation(); self.engine.dispatch(rid,g['request_id'])
+        e=self.root/'unavailable.json';e.write_text(json.dumps({'outcome':'unavailable','error':'native tool missing'}))
+        self.engine.report_error(rid,g['request_id'],e)
+        a=self.engine.next(rid)
+        self.assertEqual(a['action'],'stopped')
+        with self.assertRaisesRegex(ValueError,'restore'):
+            self.engine.retry_service(rid,g['request_id'],a['expected_unknown_at'])
+
     def test_complete_import_qc_finalization_without_ark(self):
         with mock.patch('scripts.production_runtime._make_ark_client', side_effect=AssertionError('Ark forbidden')):
             rid,g=self.generation();a=self.import_candidate(rid,g)
@@ -830,11 +931,126 @@ else:raise SystemExit(8)
         self.assertEqual(sum(c['should_invoke'] for c in claims),1)
         self.assertEqual(self.engine.status(rid)['metrics']['generation_requests'],1)
 
+    def test_capacity_replan_preserves_budget_history_and_old_plan(self):
+        self.base=self.engine.base_factory(self.root)
+        self.base.records[0]['fields']['原图'].append({'file_token':'source_2','name':'extra.png'})
+        original_download=self.base.download_attachment
+        def download(**kw):
+            original_download(**kw)
+            if kw['token']=='source_2':_write_png(Path(kw['output']),width=70)
+        self.base.download_attachment=download
+        rid=self.start()['run_id'];a=self.engine.next(rid)
+        selection=self.selection(a)
+        selection['source_evidence'].append({'source_id':'source_002','angle':'back','roles':['model'],'information_score':90})
+        selection['selected_reference_ids'].append('source_002')
+        self.submit(rid,a,'plan',selection);g=self.engine.next(rid);self.confirmed_failure(rid,g)
+        entry=self.engine._index(rid)['queue'][0]
+        before=task_state.load_state(entry['state_file'])['targets']['target_1']
+        evidence=self.root/'capacity.json';evidence.write_text(json.dumps({'evidence':'Tool rejects more than five images'}))
+        result=self.engine.tighten_capacity(rid,5,evidence)
+        self.assertTrue(result['updated'])
+        self.assertFalse(self.engine.tighten_capacity(rid,5,evidence)['updated'])
+        index=self.engine._index(rid)
+        self.assertEqual(index['capacity_updates'][0]['plans'][0]['plan'],before['target_plan'])
+        after=task_state.load_state(entry['state_file'])['targets']['target_1']
+        self.assertEqual(after['attempt_history'],before['attempt_history'])
+        expected_session=copy.deepcopy(before['session']);expected_session['capabilities']['max_input_images']=5
+        self.assertEqual(after['session'],expected_session)
+        self.assertEqual(after['attempts'],1)
+        a=self.engine.next(rid);self.assertEqual(a['action'],'select_references')
+        selection=self.selection(a)
+        selection['source_evidence'].append({'source_id':'source_002','angle':'back','roles':['model'],'information_score':90})
+        self.submit(rid,a,'plan',selection)
+        g2=self.engine.next(rid);self.assertEqual(g2['attempt'],2)
+        self.assertEqual(g2['backend_capabilities']['max_input_images'],5)
+        self.assertTrue(self.engine.dispatch(rid,g2['request_id'])['should_invoke'])
+        self.assertEqual(task_state.load_state(entry['state_file'])['targets']['target_1']['attempts'],2)
+
+    def test_capacity_change_rejects_prepared_and_unknown_calls(self):
+        rid,g=self.generation()
+        evidence=self.root/'capacity.json';evidence.write_text(json.dumps({'evidence':'Observed cap 5'}))
+        for dispatched in (False,True):
+            if dispatched:self.engine.dispatch(rid,g['request_id'])
+            before=self.engine._index_path(rid).read_bytes()
+            with self.assertRaisesRegex(ValueError,'settle'):
+                self.engine.tighten_capacity(rid,5,evidence)
+            self.assertEqual(self.engine._index_path(rid).read_bytes(),before)
+
+    def test_capacity_update_recovers_interrupted_plan_pointer_write(self):
+        rid,g=self.generation();self.confirmed_failure(rid,g)
+        evidence=self.root/'capacity.json';evidence.write_text(json.dumps({'evidence':'Observed cap 5'}))
+        original=self.engine._apply_capacity_update
+        with mock.patch.object(self.engine,'_apply_capacity_update',side_effect=[None,OSError('interrupted')]):
+            with self.assertRaises(OSError):self.engine.tighten_capacity(rid,5,evidence)
+        a=self.engine.next(rid)
+        self.assertEqual(a['action'],'select_references')
+        self.assertEqual(a['backend_capabilities']['max_input_images'],5)
+        self.assertTrue(self.engine._index(rid)['capacity_updates'][0]['applied'])
+
+    def test_resume_tolerates_field_order_but_rejects_changed_identity(self):
+        rid=self.start()['run_id'];a=self.engine.next(rid)
+        original=self.base.list_fields
+        def reordered(**kw):
+            response=original(**kw);response['items'].reverse();return response
+        self.base.list_fields=reordered
+        self.assertEqual(self.engine.resume(rid)['request_id'],a['request_id'])
+        def changed(**kw):
+            response=reordered(**kw);response['items'][0]['field_id']='changed';return response
+        self.base.list_fields=changed
+        with self.assertRaisesRegex(ValueError,'field scope changed'):self.engine.resume(rid)
+
     def test_active_session_owns_table_even_when_second_run_selects_other_record(self):
         rid,g=self.generation();self.engine.dispatch(rid,g['request_id'])
         self.base.records[0]['record_id']='rec_2'
         with self.assertRaisesRegex(ValueError,'owned|another|active|table'):
             self.start()
+
+    def legacy_checkpoint(self, record_id):
+        path=task_state.canonical_state_path(self.root/'state','app_exact','tbl_exact',record_id)
+        state=task_state.new_state(record_id=record_id,run_id='historical-legacy',
+            source_tokens=['source_1'],target_tokens=['target_1'],started_at=runner.now())
+        task_state.begin_attempt(state,target_token='target_1',classification='front',
+            reference_tokens=['source_1'],prompt='historical paid request',model='legacy',updated_at=runner.now())
+        task_state.save_state(path,state)
+        return path
+
+    def test_unselected_receiptless_legacy_checkpoint_preserved_through_completion(self):
+        path=self.legacy_checkpoint('rec_old');before=path.read_bytes()
+        rid,g=self.generation()
+        a=self.import_candidate(rid,g)
+        self.submit(rid,a,'qc',self.review(a))
+        self.assertEqual(self.engine.next(rid)['action'],'completed')
+        self.assertEqual(path.read_bytes(),before)
+        self.assertEqual(len(self.base.outputs),1)
+
+    def test_selected_legacy_checkpoint_blocks_entire_queue_before_download(self):
+        path=self.legacy_checkpoint('rec_2');before=path.read_bytes()
+        self.base=self.engine.base_factory(self.root)
+        second=copy.deepcopy(self.base.records[0]);second['record_id']='rec_2'
+        self.base.records.append(second)
+        with self.assertRaisesRegex(ValueError,'legacy record'):
+            self.start()
+        self.assertEqual(self.base.downloads,[])
+        self.assertEqual(path.read_bytes(),before)
+        self.assertFalse(task_state.canonical_state_path(self.root/'state','app_exact','tbl_exact','rec_1').exists())
+        self.assertFalse(task_state.table_claim_path(self.root/'state','app_exact','tbl_exact').exists())
+
+    def test_receipted_legacy_checkpoint_remains_table_wide_blocker(self):
+        task_state.claim_table_run(self.root/'state','app_exact','tbl_exact','historical-legacy','legacy',runs_root=self.root/'runs')
+        path=self.legacy_checkpoint('rec_old');before=path.read_bytes()
+        with self.assertRaisesRegex(ValueError,'claim|owned|paid'):
+            self.start()
+        self.assertEqual(path.read_bytes(),before)
+
+    def test_crashed_preflight_does_not_claim_unrelated_legacy_budget(self):
+        path=self.legacy_checkpoint('rec_old');before=path.read_bytes()
+        task_state.claim_table_run(self.root/'state','app_exact','tbl_exact','crashed-preflight',
+            'session',runs_root=self.root/'runs',legacy_record_ids=set())
+        with mock.patch.object(task_state,'_claim_process_alive',return_value=False):
+            rid=self.start()['run_id']
+        self.assertEqual(self.engine.next(rid)['action'],'select_references')
+        self.assertEqual(path.read_bytes(),before)
+
     def test_direct_legacy_generation_cannot_bypass_prepared_session_dispatch(self):
         rid,g=self.generation();entry=self.engine._index(rid)['queue'][0]
         with task_state.state_transaction(entry['state_file']) as state:

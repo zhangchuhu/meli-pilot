@@ -330,6 +330,10 @@ def plan_digest(plan: TargetPlan) -> str:
 
 def _base_prompt(plan: TargetPlan) -> str:
     lines = [
+        "Asset type: fashion product image edit.",
+        "Input images: Image 1 is the ONLY edit target. Image 2 is the primary garment reference; Images 3-N are complementary garment references.",
+        "Change only clothing worn or displayed in Image 1. References supply garment construction, color, and material ONLY. Never copy their people, pose, crop, props, or background.",
+        "Image 2 visible garment construction wins conflicts; Image 1 alone determines the scene and presentation.",
         "Replace the target's clothing with these ordered garment instances:",
         *(f"{index}. {instance}" for index, instance in enumerate(plan.garment_instances, 1)),
         "Remove all original clothing, including every visible remnant of the replaced garments.",
@@ -339,6 +343,8 @@ def _base_prompt(plan: TargetPlan) -> str:
         "Use garment references in this exact order: "
         + ", ".join(plan.reference_tokens) + ".",
     ]
+    if plan.classification == "detail or flat lay":
+        lines.append("Keep Image 1's detail crop or flat-lay presentation. Do not turn it into a full outfit photograph or add a person. Transfer only the garment regions visible in Image 1; unseen dress parts need not be forced into the frame.")
     if plan.garment_facts.required:
         lines.append("Required garment facts:")
         lines.extend(f"- {fact}" for fact in plan.garment_facts.required)
