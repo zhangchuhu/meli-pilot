@@ -1,0 +1,4 @@
+interface:
+  display_name: "看图生成双平台搜索词"
+  short_description: "从商品图片生成 SHEIN 美国站和美客多墨西哥站的分轮搜索词及中文解释"
+  default_prompt: "使用 $product-search-terms 根据这张商品图生成两个平台的搜索词，按搜索顺序说明每轮保留的特征。"
