@@ -1,0 +1,4 @@
+interface:
+  display_name: "以图找商品链接"
+  short_description: "优先查找同图电商商品页，核验同款证据并提取可访问的无水印原图链接"
+  default_prompt: "使用 $find-product-link-by-image 根据我上传的一张商品图片优先寻找同图商品详情页，核验商品与变体，按固定结构返回链接、来源、置信度、同图判断、无水印原图 URL 和理由。"
