@@ -113,6 +113,15 @@ class InventoryCoordinationTest(unittest.TestCase):
         self.assertEqual(result, "candidate.png")
         self.assertEqual(events, ["read", "read", "adjudicate", "paid-generate"])
 
+    def test_text_free_adjudication_is_valid(self) -> None:
+        readings = iter((reading(text=()), reading(text=("Uncertain",))))
+        inventory = infographic_text.settle_inventory(
+            "target-info", read=lambda _token: next(readings),
+            adjudicate=lambda *_args: reading(text=()),
+        )
+        self.assertEqual(inventory.visible_text, ())
+        self.assertTrue(inventory.adjudicated)
+
     def test_failed_adjudication_blocks_paid_generation(self) -> None:
         paid_calls: list[object] = []
         readings = iter((reading(), reading(text=("FLOWYHEM",))))
@@ -121,7 +130,7 @@ class InventoryCoordinationTest(unittest.TestCase):
             infographic_text.settle_then_generate(
                 "target-info",
                 read=lambda _token: next(readings),
-                adjudicate=lambda *_args: reading(text=()),
+                adjudicate=lambda *_args: reading(text=("",)),
                 paid_generate=lambda inventory: paid_calls.append(inventory),
             )
 

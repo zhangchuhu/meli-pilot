@@ -198,7 +198,7 @@ def validate_inventory(raw: str, *, request_id: str, target_digest: str,
     _bound(value, request_id=request_id, target_digest=target_digest, reading_round=reading_round)
     inventory = _object(value['inventory'], {'visible_text', 'panels', 'garment_instances'})
     return infographic_text.InventoryReading(target_token,
-        _strings(inventory['visible_text'], 'visible text', maximum=128, unique=False),
+        _strings(inventory['visible_text'], 'visible text', maximum=128, empty=True, unique=False),
         _strings(inventory['panels'], 'panels', maximum=64, unique=False),
         _strings(inventory['garment_instances'], 'garment instances', maximum=12, unique=False))
 

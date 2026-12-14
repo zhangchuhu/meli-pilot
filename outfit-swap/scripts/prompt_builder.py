@@ -284,7 +284,7 @@ def deserialize_plan(value: object) -> TargetPlan:
                 target_token=inventory_value["target_token"],
                 visible_text=string_list(
                     inventory_value["visible_text"], "visible text",
-                    allow_empty=False,
+                    allow_empty=True,
                 ),
                 panels=string_list(
                     inventory_value["panels"], "panels", allow_empty=False,
@@ -359,6 +359,8 @@ def _base_prompt(plan: TargetPlan) -> str:
             separators=(",", ":"),
         )
         lines.append("Preserve this settled infographic inventory exactly: " + inventory)
+        if not plan.infographic_inventory.visible_text:
+            lines.append("The target contains no visible text. Keep it text-free; do not add captions, labels, or lettering.")
     return "\n".join(lines)
 
 

@@ -159,6 +159,45 @@ class ProtocolTest(unittest.TestCase):
         payload['source_evidence'][0]['roles'].append('instance:dress')
         self.assertEqual(self.select(payload, inventory=inventory).garment_instances, ('dress',))
 
+    def test_text_free_inventory_roundtrip_prompt_and_qc(self):
+        value = {'schema_version': 1, 'request_id': 'inv', 'target_digest': D,
+                 'reading_round': 1, 'inventory': {'visible_text': [],
+                 'panels': ['front', 'back'], 'garment_instances': ['dress']}}
+        def validate(payload):
+            return protocol.validate_inventory(json.dumps(payload), request_id='inv',
+                target_digest=D, reading_round=1, target_token='target')
+        reading = validate(value)
+        inventory = protocol.resolve_inventory((reading, reading))
+        self.assertEqual(inventory.visible_text, ())
+        selection = copy.deepcopy(self.selection)
+        selection['classification'] = 'infographic'
+        selection['source_evidence'][0]['roles'].append('instance:dress')
+        plan = self.select(selection, inventory=inventory)
+        restored = prompt_builder.deserialize_plan(json.loads(prompt_builder.serialize_plan(plan)))
+        self.assertEqual(restored.infographic_inventory.visible_text, ())
+        self.assertIn('"visible_text":[]', prompt_builder.build_prompt(restored, attempt=1).text)
+        report = qc()
+        report['scores']['text_layout'] = 100
+        report.update(exact_text=True, added_text=[], missing_text=[],
+                      instances_exact=True, panel_count_exact=True, panel_layout_exact=True)
+        self.assertTrue(vision_qc.early_accept(vision_qc.parse_report(json.dumps(report), infographic=True), infographic=True))
+        report['added_text'] = ['Invented headline']
+        self.assertFalse(vision_qc.early_accept(vision_qc.parse_report(json.dumps(report), infographic=True), infographic=True))
+        for field, bad in [('visible_text', None), ('visible_text', ''),
+                           ('visible_text', [1]), ('visible_text', ['']),
+                           ('visible_text', ['x' * 4097]), ('visible_text', ['x'] * 129),
+                           ('panels', []), ('garment_instances', [])]:
+            invalid = copy.deepcopy(value)
+            invalid['inventory'][field] = bad
+            with self.subTest(field=field, bad=repr(bad)[:40]), self.assertRaises(ValueError):
+                validate(invalid)
+        valid = copy.deepcopy(value)
+        # Envelope size is also bounded; test each boundary independently.
+        valid['inventory']['visible_text'] = ['x'] * 128
+        self.assertEqual(len(validate(valid).visible_text), 128)
+        valid['inventory']['visible_text'] = ['x' * 4096]
+        self.assertEqual(len(validate(valid).visible_text[0]), 4096)
+
     def test_inventory_preserves_literal_order_and_rejects_identity_or_round_change(self):
         value = {'schema_version': 1, 'request_id': 'inv', 'target_digest': D, 'reading_round': 1,
                  'inventory': {'visible_text': ['Hello!', 'Hello!'], 'panels': ['main'], 'garment_instances': ['dress']}}

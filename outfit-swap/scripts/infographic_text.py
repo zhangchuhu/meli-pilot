@@ -10,8 +10,8 @@ class InventoryError(ValueError):
     """Raised when an infographic inventory cannot be safely settled."""
 
 
-def _literal_tuple(value: object, name: str) -> tuple[str, ...]:
-    if (not isinstance(value, tuple) or not value
+def _literal_tuple(value: object, name: str, *, allow_empty: bool = False) -> tuple[str, ...]:
+    if (not isinstance(value, tuple) or (not value and not allow_empty)
             or not all(isinstance(item, str) and item for item in value)):
         raise InventoryError(f"{name} must be a non-empty tuple of literal strings")
     return value
@@ -27,7 +27,7 @@ class InventoryReading:
     def __post_init__(self) -> None:
         if not isinstance(self.target_token, str) or not self.target_token:
             raise InventoryError("inventory target token must not be empty")
-        _literal_tuple(self.visible_text, "visible text")
+        _literal_tuple(self.visible_text, "visible text", allow_empty=True)
         _literal_tuple(self.panels, "panels")
         _literal_tuple(self.garment_instances, "garment instances")
 
@@ -45,7 +45,7 @@ class InfographicInventory:
     def __post_init__(self) -> None:
         if not isinstance(self.target_token, str) or not self.target_token:
             raise InventoryError("inventory target token must not be empty")
-        _literal_tuple(self.visible_text, "visible text")
+        _literal_tuple(self.visible_text, "visible text", allow_empty=True)
         _literal_tuple(self.panels, "panels")
         _literal_tuple(self.garment_instances, "garment instances")
         if (not isinstance(self.reading_count, int)
