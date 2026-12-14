@@ -397,6 +397,40 @@ class LarkBaseClientTest(unittest.TestCase):
         self.assertNotIn(secret, rendered)
         self.assertNotIn("app-token-secret", rendered)
 
+    def test_block_resolver_confirms_table_and_exact_view(self):
+        from unittest.mock import patch
+        url = "https://example.feishu.cn/base/app123?table=tbl123&view=vew123"
+        modern = {"ok": True, "data": {"base_token": "app123", "block_id": "tbl123", "resource_type": "bitable"}}
+        blocks = {"ok": True, "data": {"blocks": [{"id": "tbl123", "type": "table"}]}}
+        view = {"ok": True, "data": {"view": {"view_id": "vew123"}}}
+        with patch.object(self.client, "_json", side_effect=[modern, blocks, view]) as call:
+            result = self.client.resolve_base(url)
+        self.assertEqual(result["data"]["view_id"], "vew123")
+        self.assertEqual(result["data"]["table_id"], "tbl123")
+        self.assertEqual(call.call_args_list[2].args[0], [
+            "base", "+view-get", "--base-token", "app123", "--table-id", "tbl123",
+            "--view-id", "vew123", "--as", "user"])
+
+    def test_block_resolver_rejects_unverified_or_changed_scope(self):
+        from unittest.mock import patch
+        url = "https://example.feishu.cn/base/app123?table=tbl123&view=vew123"
+        modern = {"ok": True, "data": {"base_token": "app123", "block_id": "tbl123", "resource_type": "bitable"}}
+        cases = [
+            [modern, {"data": {"blocks": [{"id": "tbl123", "type": "dashboard"}]}}],
+            [modern, {"data": {"blocks": []}}],
+            [modern, {"data": {"blocks": [{"id": "tbl123", "type": "table"}]}}, {"data": {"view": {"view_id": "other"}}}],
+            [{"data": {"base_token": "other", "block_id": "tbl123"}}],
+            [modern, {"ok": False, "error": {"type": "authentication"}}],
+        ]
+        for responses in cases:
+            with self.subTest(responses=responses), patch.object(self.client, "_json", side_effect=responses):
+                with self.assertRaises(LarkRunnerError):
+                    self.client.resolve_base(url)
+        for bad in [url + "&view=vew456", url.replace("&view=vew123", ""), url + "&record_id=rec123"]:
+            with patch.object(self.client, "_json", return_value=modern):
+                with self.assertRaises(LarkRunnerError):
+                    self.client.resolve_base(bad)
+
     def test_non_file_calls_return_json_from_the_cli(self) -> None:
         """Fails if typed read commands do not parse the CLI's JSON response."""
         self.assertEqual(

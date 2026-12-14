@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
+from urllib.parse import urlsplit, parse_qs
 
 
 class LarkRunnerError(RuntimeError):
@@ -49,10 +51,54 @@ class LarkBaseClient:
 
     def resolve_base(self, base_url: str) -> dict:
         """Resolve one Base URL using the authenticated user identity."""
-        return self._json([
+        response = self._json([
             "base", "+url-resolve", "--url", self._required(base_url, "base URL"),
             "--as", "user",
         ])
+        payload = response.get("data", response)
+        if not isinstance(payload, dict) or "block_id" not in payload:
+            return response  # Older CLI already returns table_id/view_id.
+        parsed = urlsplit(base_url)
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        parts = parsed.path.strip("/").split("/")
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.fragment
+                or parsed.username is not None or parsed.password is not None
+                or len(parts) != 2 or parts[0] != "base"
+                or set(query) != {"table", "view"}
+                or any(len(query[k]) != 1 for k in ("table", "view"))):
+            raise LarkRunnerError("block resolver requires one exact Base table-view URL")
+        app, table, view = parts[1], query["table"][0], query["view"][0]
+        if (not all(re.fullmatch(r"[A-Za-z0-9_-]+", x) for x in (app, table, view))
+                or not table.startswith("tbl") or not view.startswith("vew")
+                or response.get("ok") is False
+                or payload.get("base_token") != app or payload.get("block_id") != table
+                or "record_id" in payload or "record_id" in response
+                or payload.get("resource_type") != "bitable"
+                or ("table_id" in payload and payload["table_id"] != table)
+                or ("view_id" in payload and payload["view_id"] != view)):
+            raise LarkRunnerError("Base block resolver identity did not match the exact URL")
+        blocks_response = self._json([
+            "base", "+base-block-list", "--base-token", app, "--as", "user",
+        ])
+        blocks_data = blocks_response.get("data", blocks_response)
+        blocks = blocks_data.get("blocks") if isinstance(blocks_data, dict) else None
+        if blocks_response.get("ok") is False or not isinstance(blocks, list):
+            raise LarkRunnerError("Base block verification failed; requires base:block:read")
+        matches = [b for b in blocks if isinstance(b, dict) and b.get("id") == table]
+        if len(matches) != 1 or matches[0].get("type") != "table":
+            raise LarkRunnerError("URL block is not one verified table")
+        view_response = self._json([
+            "base", "+view-get", "--base-token", app, "--table-id", table,
+            "--view-id", view, "--as", "user",
+        ])
+        view_data = view_response.get("data", view_response)
+        if isinstance(view_data, dict):
+            view_data = view_data.get("view", view_data)
+        if (view_response.get("ok") is False or not isinstance(view_data, dict)
+                or view_data.get("view_id", view_data.get("id")) != view
+                or ("table_id" in view_data and view_data["table_id"] != table)):
+            raise LarkRunnerError("Exact view verification failed; requires base:view:read")
+        return {**response, "data": {**payload, "table_id": table, "view_id": view}}
 
     def list_fields(
             self, *, app_token: str, table_id: str, limit: int = 200,

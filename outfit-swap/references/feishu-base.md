@@ -20,6 +20,15 @@ Treat a missing/mistyped field or status option as a global preflight failure. T
 
 List the exact resolved `view_id` without `--filter-json`: installed `lark-cli` makes that filter override the view and could broaden scope. Validate the exact status shape for every returned record, then select `未开始` locally by default or `失败` locally only for explicit `--retry-failed`. Skip `成功` in both modes.
 
+For newer CLI `+url-resolve` responses containing `block_id`, the transport verifies
+that the exact URL's Base/block identities match, confirms a unique `type=table`
+entry using `+base-block-list`, then confirms the exact view using `+view-get`.
+Only after these reads succeed does it normalize `table_id` and `view_id` for the
+existing scope checks. This requires `base:block:read` and `base:view:read` user
+permissions. Missing permissions, unknown response shapes, non-table blocks and
+mismatched views stop preflight; never infer a table solely from the URL.
+Legacy responses already containing exact table/view identities remain supported.
+
 While `has_more` is true, advance listing offset by the returned record count, preserve every page artifact, and retain cross-page record order. Treat 2,000 as the per-page cap, not the run cap. Reject a zero-progress page. Complete all page, record-ID, status, attachment-envelope, and ordering validation before binding the first state or downloading the first attachment; a later page failure must leave every record untouched.
 
 `--record-limit N` is an optional positive bounded-canary control and is unbounded by default. Fetch and validate the complete exact-view inventory before applying the limit. Then select the first N eligible records in stable view order before binding the first state, creating a record directory, downloading an attachment, or materializing record services. The limit never changes `base_token`, `table_id`, `view_id`, status selection, pagination, or envelope validation; it only truncates the already validated local eligible queue.
